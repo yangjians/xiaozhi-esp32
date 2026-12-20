@@ -120,8 +120,9 @@ public:
     }
     // angle: 0..180, 90 = facing forward
     void SetAngle(int angle) {
-        if (angle < 0) angle = 0;
-        if (angle > 180) angle = 180;
+        // Display + ToF are mounted on the servo: limit travel to protect cables
+        if (angle < 20) angle = 20;
+        if (angle > 160) angle = 160;
         angle_ = angle;
         uint32_t pulse_us = 500 + (uint32_t)angle * 2000 / 180;  // 0.5..2.5 ms
         uint32_t duty = pulse_us * 16384 / 20000;
