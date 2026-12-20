@@ -10,12 +10,90 @@
 #include <driver/ledc.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <driver/i2c_master.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include "mcp_server.h"
 
 #define MOTOR_AIN1_GPIO GPIO_NUM_14  // IN1
 #define MOTOR_AIN2_GPIO GPIO_NUM_13  // IN2
 #define MOTOR_BIN1_GPIO GPIO_NUM_12  // IN3
 #define MOTOR_BIN2_GPIO GPIO_NUM_11  // IN4
+
+
+// ---- VL53L0X laser ToF ranging (I2C: SDA=GPIO17, SCL=GPIO2, addr 0x29) ----
+#define TOF_SDA_GPIO GPIO_NUM_17
+#define TOF_SCL_GPIO GPIO_NUM_2
+#define TOF_ADDR     0x29
+
+class TofSensor {
+public:
+    bool Init() {
+        i2c_master_bus_config_t bus_cfg = {};
+        bus_cfg.i2c_port = I2C_NUM_0;
+        bus_cfg.sda_io_num = TOF_SDA_GPIO;
+        bus_cfg.scl_io_num = TOF_SCL_GPIO;
+        bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+        bus_cfg.glitch_ignore_cnt = 7;
+        bus_cfg.flags.enable_internal_pullup = true;
+        if (i2c_new_master_bus(&bus_cfg, &bus_) != ESP_OK) return false;
+        i2c_device_config_t dev_cfg = {};
+        dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        dev_cfg.device_address = TOF_ADDR;
+        dev_cfg.scl_speed_hz = 400000;
+        if (i2c_master_bus_add_device(bus_, &dev_cfg, &dev_) != ESP_OK) return false;
+
+        uint8_t id = 0;
+        if (!ReadReg(0xC0, &id, 1) || id != 0xEE) {
+            ESP_LOGW("ToF", "VL53L0X not found (id=0x%02x)", id);
+            return false;
+        }
+        // Minimal init sequence (continuous ranging mode)
+        WriteReg(0x88, 0x00);
+        WriteReg(0x80, 0x01); WriteReg(0xFF, 0x01); WriteReg(0x00, 0x00);
+        ReadReg(0x91, &stop_variable_, 1);
+        WriteReg(0x00, 0x01); WriteReg(0xFF, 0x00); WriteReg(0x80, 0x00);
+        WriteReg(0x0A, 0x04);  // interrupt: new sample ready
+        WriteReg(0x0B, 0x01);  // clear interrupt
+        // Start continuous ranging
+        WriteReg(0x80, 0x01); WriteReg(0xFF, 0x01); WriteReg(0x00, 0x00);
+        WriteReg(0x91, stop_variable_);
+        WriteReg(0x00, 0x01); WriteReg(0xFF, 0x00); WriteReg(0x80, 0x00);
+        WriteReg(0x00, 0x02);  // SYSRANGE_START: continuous
+        ok_ = true;
+        ESP_LOGI("ToF", "VL53L0X ready");
+        return true;
+    }
+
+    // Returns distance in mm, or -1 if unavailable/out of range
+    int ReadMm() {
+        if (!ok_) return -1;
+        uint8_t status = 0;
+        if (!ReadReg(0x13, &status, 1) || (status & 0x07) == 0) return last_mm_;
+        uint8_t buf[12];
+        if (!ReadReg(0x14, buf, 12)) return -1;
+        WriteReg(0x0B, 0x01);  // clear interrupt
+        int mm = (buf[10] << 8) | buf[11];
+        if (mm >= 8190) return -1;  // out of range
+        last_mm_ = mm;
+        return mm;
+    }
+
+private:
+    i2c_master_bus_handle_t bus_ = nullptr;
+    i2c_master_dev_handle_t dev_ = nullptr;
+    uint8_t stop_variable_ = 0;
+    int last_mm_ = -1;
+    bool ok_ = false;
+
+    bool WriteReg(uint8_t reg, uint8_t val) {
+        uint8_t data[2] = {reg, val};
+        return i2c_master_transmit(dev_, data, 2, 100) == ESP_OK;
+    }
+    bool ReadReg(uint8_t reg, uint8_t* out, size_t len) {
+        return i2c_master_transmit_receive(dev_, &reg, 1, out, len, 100) == ESP_OK;
+    }
+};
 
 class MotorController {
 public:
@@ -51,6 +129,8 @@ public:
         timer_args.name = "motor_stop";
         ESP_ERROR_CHECK(esp_timer_create(&timer_args, &stop_timer_));
 
+        tof_.Init();
+        xTaskCreate(&MotorController::ObstacleTask, "obstacle", 3072, this, 5, nullptr);
         RegisterTools();
         ESP_LOGI("Motor", "DRV8833 ready");
     }
@@ -62,12 +142,14 @@ public:
     }
 
     void Stop() {
+        moving_forward_ = false;
         esp_timer_stop(stop_timer_);
         SetMotors(0, 0);
     }
 
     // Move with differential drive, auto-stop after duration_ms
     void Move(int left, int right, int duration_ms) {
+        moving_forward_ = (left > 0 && right > 0);
         SetMotors(left, right);
         esp_timer_stop(stop_timer_);
         if (duration_ms > 0) {
@@ -78,6 +160,21 @@ public:
 
 private:
     esp_timer_handle_t stop_timer_ = nullptr;
+    TofSensor tof_;
+    volatile bool moving_forward_ = false;
+
+    static void ObstacleTask(void* arg) {
+        auto* self = static_cast<MotorController*>(arg);
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            if (!self->moving_forward_) continue;
+            int mm = self->tof_.ReadMm();
+            if (mm > 0 && mm < 150) {  // obstacle within 15 cm: auto stop
+                ESP_LOGW("Motor", "Obstacle at %d mm, stopping", mm);
+                self->Stop();
+            }
+        }
+    }
 
     static void OnStopTimer(void* arg) {
         static_cast<MotorController*>(arg)->SetMotors(0, 0);
@@ -133,6 +230,12 @@ private:
                 int s = p["speed"].value<int>();
                 Move(s, -s, p["duration_ms"].value<int>());
                 return true;
+            });
+        mcp.AddTool("self.car.get_distance",
+            "Measure the distance to the obstacle in front of the car, in millimeters. Returns -1 if out of range.",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                return tof_.ReadMm();
             });
         mcp.AddTool("self.car.stop",
             "Stop the car immediately.",
