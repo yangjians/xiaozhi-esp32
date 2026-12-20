@@ -99,6 +99,12 @@ private:
 // ---- MG90S servo (head / ToF scanner): signal=GPIO10, power 5V separate, GND common ----
 #define SERVO_GPIO GPIO_NUM_10
 
+// ---- TCRT5000 IR line tracking: left=GPIO8, right=GPIO9, DO digital out ----
+// Most modules output HIGH over black line; flip LINE_BLACK_LEVEL if yours is opposite.
+#define LINE_LEFT_GPIO  GPIO_NUM_8
+#define LINE_RIGHT_GPIO GPIO_NUM_9
+#define LINE_BLACK_LEVEL 1
+
 class Servo {
 public:
     void Init() {
@@ -170,6 +176,12 @@ public:
 
         tof_.Init();
         servo_.Init();
+        gpio_config_t line_conf = {};
+        line_conf.pin_bit_mask = (1ULL << LINE_LEFT_GPIO) | (1ULL << LINE_RIGHT_GPIO);
+        line_conf.mode = GPIO_MODE_INPUT;
+        line_conf.pull_up_en = GPIO_PULLUP_ENABLE;
+        gpio_config(&line_conf);
+        xTaskCreate(&MotorController::LineTask, "line_follow", 3072, this, 5, nullptr);
         xTaskCreate(&MotorController::ObstacleTask, "obstacle", 3072, this, 5, nullptr);
         RegisterTools();
         ESP_LOGI("Motor", "DRV8833 ready");
@@ -189,6 +201,7 @@ public:
 
     // Move with differential drive, auto-stop after duration_ms
     void Move(int left, int right, int duration_ms) {
+        line_following_ = false;
         moving_forward_ = (left > 0 && right > 0);
         SetMotors(left, right);
         esp_timer_stop(stop_timer_);
@@ -203,6 +216,26 @@ private:
     TofSensor tof_;
     Servo servo_;
     volatile bool moving_forward_ = false;
+    volatile bool line_following_ = false;
+
+    static void LineTask(void* arg) {
+        auto* self = static_cast<MotorController*>(arg);
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            if (!self->line_following_) continue;
+            bool left_black = gpio_get_level(LINE_LEFT_GPIO) == LINE_BLACK_LEVEL;
+            bool right_black = gpio_get_level(LINE_RIGHT_GPIO) == LINE_BLACK_LEVEL;
+            if (left_black && right_black) {
+                self->SetMotors(0, 0);          // crossroad / finish line: stop
+            } else if (left_black) {
+                self->SetMotors(10, 55);        // drifted right: steer left
+            } else if (right_black) {
+                self->SetMotors(55, 10);        // drifted left: steer right
+            } else {
+                self->SetMotors(50, 50);        // on track: straight
+            }
+        }
+    }
 
     static void ObstacleTask(void* arg) {
         auto* self = static_cast<MotorController*>(arg);
@@ -302,6 +335,14 @@ private:
                 char buf[96];
                 snprintf(buf, sizeof(buf), "{\"left\":%d,\"center\":%d,\"right\":%d}", d[0], d[1], d[2]);
                 return std::string(buf);
+            });
+        mcp.AddTool("self.car.line_follow",
+            "Start or stop IR line following mode. The car follows a black line on the floor by itself.",
+            PropertyList({Property("enable", kPropertyTypeBoolean)}),
+            [this](const PropertyList& p) -> ReturnValue {
+                line_following_ = p["enable"].value<bool>();
+                if (!line_following_) Stop();
+                return true;
             });
         mcp.AddTool("self.car.stop",
             "Stop the car immediately.",
