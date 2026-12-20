@@ -95,6 +95,44 @@ private:
     }
 };
 
+
+// ---- MG90S servo (head / ToF scanner): signal=GPIO10, power 5V separate, GND common ----
+#define SERVO_GPIO GPIO_NUM_10
+
+class Servo {
+public:
+    void Init() {
+        ledc_timer_config_t timer = {};
+        timer.speed_mode = LEDC_LOW_SPEED_MODE;
+        timer.timer_num = LEDC_TIMER_3;
+        timer.duty_resolution = LEDC_TIMER_14_BIT;
+        timer.freq_hz = 50;
+        timer.clk_cfg = LEDC_AUTO_CLK;
+        ESP_ERROR_CHECK(ledc_timer_config(&timer));
+        ledc_channel_config_t ch = {};
+        ch.gpio_num = SERVO_GPIO;
+        ch.speed_mode = LEDC_LOW_SPEED_MODE;
+        ch.channel = LEDC_CHANNEL_0;
+        ch.timer_sel = LEDC_TIMER_3;
+        ch.duty = 0;
+        ESP_ERROR_CHECK(ledc_channel_config(&ch));
+        SetAngle(90);
+    }
+    // angle: 0..180, 90 = facing forward
+    void SetAngle(int angle) {
+        if (angle < 0) angle = 0;
+        if (angle > 180) angle = 180;
+        angle_ = angle;
+        uint32_t pulse_us = 500 + (uint32_t)angle * 2000 / 180;  // 0.5..2.5 ms
+        uint32_t duty = pulse_us * 16384 / 20000;
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+    }
+    int angle() const { return angle_; }
+private:
+    int angle_ = 90;
+};
+
 class MotorController {
 public:
     MotorController() {
@@ -130,6 +168,7 @@ public:
         ESP_ERROR_CHECK(esp_timer_create(&timer_args, &stop_timer_));
 
         tof_.Init();
+        servo_.Init();
         xTaskCreate(&MotorController::ObstacleTask, "obstacle", 3072, this, 5, nullptr);
         RegisterTools();
         ESP_LOGI("Motor", "DRV8833 ready");
@@ -161,6 +200,7 @@ public:
 private:
     esp_timer_handle_t stop_timer_ = nullptr;
     TofSensor tof_;
+    Servo servo_;
     volatile bool moving_forward_ = false;
 
     static void ObstacleTask(void* arg) {
@@ -236,6 +276,31 @@ private:
             PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
                 return tof_.ReadMm();
+            });
+        mcp.AddTool("self.car.look",
+            "Turn the head (laser sensor) to an angle. angle: 0=full left, 90=forward, 180=full right.",
+            PropertyList({Property("angle", kPropertyTypeInteger, 0, 180)}),
+            [this](const PropertyList& p) -> ReturnValue {
+                servo_.SetAngle(p["angle"].value<int>());
+                return true;
+            });
+        mcp.AddTool("self.car.scan",
+            "Scan left, center and right with the laser sensor and return distances in mm as JSON, e.g. {\"left\":800,\"center\":300,\"right\":1200}. -1 means out of range (clear).",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                int d[3];
+                const int angles[3] = {30, 90, 150};
+                for (int i = 0; i < 3; i++) {
+                    servo_.SetAngle(angles[i]);
+                    vTaskDelay(pdMS_TO_TICKS(450));
+                    tof_.ReadMm();
+                    vTaskDelay(pdMS_TO_TICKS(120));
+                    d[i] = tof_.ReadMm();
+                }
+                servo_.SetAngle(90);
+                char buf[96];
+                snprintf(buf, sizeof(buf), "{\"left\":%d,\"center\":%d,\"right\":%d}", d[0], d[1], d[2]);
+                return std::string(buf);
             });
         mcp.AddTool("self.car.stop",
             "Stop the car immediately.",
