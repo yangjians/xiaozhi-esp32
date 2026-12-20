@@ -185,6 +185,7 @@ public:
         line_conf.pull_up_en = GPIO_PULLUP_ENABLE;
         gpio_config(&line_conf);
         xTaskCreate(&MotorController::LineTask, "line_follow", 3072, this, 5, nullptr);
+        xTaskCreate(&MotorController::CoulombTask, "coulomb", 3072, this, 4, nullptr);
         xTaskCreate(&MotorController::ObstacleTask, "obstacle", 3072, this, 5, nullptr);
         RegisterTools();
         ESP_LOGI("Motor", "DRV8833 ready");
@@ -220,6 +221,40 @@ private:
     Servo servo_;
     volatile bool moving_forward_ = false;
     volatile bool line_following_ = false;
+    volatile float consumed_mah_ = 0;       // coulomb counting since last full charge
+    volatile float current_ma_ = 0;
+    static constexpr float kCapacityMah = 5000.0f;  // usable capacity of 5600mAh pack
+
+    // INA219 on shared I2C bus (SDA=17 SCL=2), addr 0x40, R100 shunt in 5V line
+    bool Ina219Read(uint8_t reg, uint16_t* out) {
+        i2c_cmd_handle_t cmd = i2c_cmd_link_create();
+        i2c_master_start(cmd);
+        i2c_master_write_byte(cmd, (0x40 << 1) | I2C_MASTER_WRITE, true);
+        i2c_master_write_byte(cmd, reg, true);
+        i2c_master_start(cmd);
+        i2c_master_write_byte(cmd, (0x40 << 1) | I2C_MASTER_READ, true);
+        uint8_t buf[2];
+        i2c_master_read(cmd, buf, 2, I2C_MASTER_LAST_NACK);
+        i2c_master_stop(cmd);
+        esp_err_t err = i2c_master_cmd_begin(I2C_NUM_0, cmd, pdMS_TO_TICKS(50));
+        i2c_cmd_link_delete(cmd);
+        if (err != ESP_OK) return false;
+        *out = (buf[0] << 8) | buf[1];
+        return true;
+    }
+    static void CoulombTask(void* arg) {
+        auto* self = static_cast<MotorController*>(arg);
+        while (true) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            uint16_t raw;
+            if (self->Ina219Read(0x01, &raw)) {  // shunt voltage, 10uV/LSB, 0.1 ohm
+                float ma = (int16_t)raw * 0.1f;
+                if (ma < 0) ma = 0;
+                self->current_ma_ = ma;
+                self->consumed_mah_ += ma / 3600.0f;
+            }
+        }
+    }
 
     static void LineTask(void* arg) {
         auto* self = static_cast<MotorController*>(arg);
@@ -348,22 +383,14 @@ private:
                 return true;
             });
         mcp.AddTool("self.car.battery",
-            "Get the car battery voltage and estimated remaining percentage.",
-            PropertyList(),
-            [this](const PropertyList&) -> ReturnValue {
-                adc_oneshot_unit_handle_t adc = nullptr;
-                adc_oneshot_unit_init_cfg_t unit_cfg = {.unit_id = ADC_UNIT_1};
-                if (adc_oneshot_new_unit(&unit_cfg, &adc) != ESP_OK) return std::string("{\"error\":\"adc init failed\"}");
-                adc_oneshot_chan_cfg_t chan_cfg = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
-                adc_oneshot_config_channel(adc, ADC_CHANNEL_0, &chan_cfg);
-                int raw = 0, sum = 0;
-                for (int i = 0; i < 16; i++) { adc_oneshot_read(adc, ADC_CHANNEL_0, &raw); sum += raw; }
-                adc_oneshot_del_unit(adc);
-                float v = (sum / 16.0f) / 4095.0f * 3.3f * 2.0f;  // 100k/100k divider
-                int pct = (int)((v - 3.0f) / 1.2f * 100);
+            "Get battery remaining percentage estimate and current draw in mA (INA219 coulomb counting). Call with reset=true after a full charge to recalibrate.",
+            PropertyList({Property("reset", kPropertyTypeBoolean)}),
+            [this](const PropertyList& p) -> ReturnValue {
+                if (p["reset"].value<bool>()) consumed_mah_ = 0;
+                float pct = 100.0f * (1.0f - consumed_mah_ / kCapacityMah);
                 if (pct < 0) pct = 0; if (pct > 100) pct = 100;
-                char buf[96];
-                snprintf(buf, sizeof(buf), "{\"voltage\":%.2f,\"percent\":%d}", v, pct);
+                char buf[128];
+                snprintf(buf, sizeof(buf), "{\"percent\":%.0f,\"current_ma\":%.0f,\"consumed_mah\":%.0f}", pct, current_ma_, consumed_mah_);
                 return std::string(buf);
             });
         mcp.AddTool("self.car.stop",
