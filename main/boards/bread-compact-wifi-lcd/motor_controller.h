@@ -1,9 +1,14 @@
-// motor_controller.h
-// DRV8833 dual DC motor driver + Xiaozhi MCP tools (voice-controlled car)
-// Hardware: ESP32-S3 N16R8, DRV8833 module
-// Wiring (per user's wiring diagram): IN1=GPIO14 IN2=GPIO13 (motor A, OUT1/OUT2),
-//         IN3=GPIO12 IN4=GPIO11 (motor B, OUT3/OUT4), EEP enabled by J2 jumper on module,
-//         VCC = motor power supply, GND common with ESP32.
+// motor_controller.h —— 小智 AI 小车全部外设驱动 + MCP 语音工具
+// 硬件：ESP32-S3 N16R8 开发板
+// 模块与接线（与接线图一致）：
+//   电机驱动 DRV8833：IN1=GPIO14 IN2=GPIO13（电机A），IN3=GPIO12 IN4=GPIO11（电机B），
+//                     EEP 用模块 J2 跳线使能（不占 GPIO），VCC 接 5V，GND 共地
+//   激光测距 VL53L0X：SDA=GPIO17，SCL=GPIO2，I2C 地址 0x29，装在舵机上
+//   舵机 MG90S 180度：信号=GPIO10，电源 5V，带显示屏+激光一起转（限位 20~160 度防扯线）
+//   红外循迹 TCRT5000 x2：左 DO=GPIO8，右 DO=GPIO9，装车底离地 1~2cm，AO 不接
+//   电量检测 INA219：串联在电池 5V 正极线上，SDA=GPIO17 SCL=GPIO2（与激光共用 I2C），地址 0x40
+//   电源：5V2A 5600mAh 电池包（带保护、Type-C 充电），全部模块共地
+// 语音工具：前进/后退/左转/右转/停、测距、摇头、扫描、循迹开关、电量查询
 #pragma once
 
 #include <driver/gpio.h>
@@ -21,12 +26,12 @@
 #define MOTOR_BIN2_GPIO GPIO_NUM_11  // IN4
 
 
-// ---- VL53L0X laser ToF ranging (I2C: SDA=GPIO17, SCL=GPIO2, addr 0x29) ----
+// ================= 激光测距 VL53L0X（I2C） =================
 #define TOF_SDA_GPIO GPIO_NUM_17
 #define TOF_SCL_GPIO GPIO_NUM_2
 #define TOF_ADDR     0x29
 
-class TofSensor {
+// VL53L0X 最小驱动：连续测距模式，返回毫米
 public:
     bool Init() {
         i2c_master_bus_config_t bus_cfg = {};
@@ -48,14 +53,14 @@ public:
             ESP_LOGW("ToF", "VL53L0X not found (id=0x%02x)", id);
             return false;
         }
-        // Minimal init sequence (continuous ranging mode)
+        // 最小初始化序列（连续测距）
         WriteReg(0x88, 0x00);
         WriteReg(0x80, 0x01); WriteReg(0xFF, 0x01); WriteReg(0x00, 0x00);
         ReadReg(0x91, &stop_variable_, 1);
         WriteReg(0x00, 0x01); WriteReg(0xFF, 0x00); WriteReg(0x80, 0x00);
         WriteReg(0x0A, 0x04);  // interrupt: new sample ready
         WriteReg(0x0B, 0x01);  // clear interrupt
-        // Start continuous ranging
+        // 启动连续测距
         WriteReg(0x80, 0x01); WriteReg(0xFF, 0x01); WriteReg(0x00, 0x00);
         WriteReg(0x91, stop_variable_);
         WriteReg(0x00, 0x01); WriteReg(0xFF, 0x00); WriteReg(0x80, 0x00);
@@ -65,7 +70,9 @@ public:
         return true;
     }
 
-    // Returns distance in mm, or -1 if unavailable/out of range
+    // 读距离（毫米）；-1 表示超量程或模块未就绪
+    i2c_master_bus_handle_t bus() const { return bus_; }  // 供 INA219 共用总线
+
     int ReadMm() {
         if (!ok_) return -1;
         uint8_t status = 0;
@@ -74,7 +81,7 @@ public:
         if (!ReadReg(0x14, buf, 12)) return -1;
         WriteReg(0x0B, 0x01);  // clear interrupt
         int mm = (buf[10] << 8) | buf[11];
-        if (mm >= 8190) return -1;  // out of range
+        if (mm >= 8190) return -1;  // 8190 是超量程标志
         last_mm_ = mm;
         return mm;
     }
@@ -96,19 +103,17 @@ private:
 };
 
 
-// ---- MG90S servo (head / ToF scanner): signal=GPIO10, power 5V separate, GND common ----
+// ================= 舵机 MG90S（摇头/扫描） =================
 #define SERVO_GPIO GPIO_NUM_10
 
-// ---- TCRT5000 IR line tracking: left=GPIO8, right=GPIO9, DO digital out ----
-// Most modules output HIGH over black line; flip LINE_BLACK_LEVEL if yours is opposite.
+// ================= 红外循迹 TCRT5000 x2 =================
+// 多数模块压黑线时 DO 输出高电平；若你的模块相反，把 LINE_BLACK_LEVEL 改成 0
 #define LINE_LEFT_GPIO  GPIO_NUM_8
 #define LINE_RIGHT_GPIO GPIO_NUM_9
 #define LINE_BLACK_LEVEL 1
 
-// ---- Battery voltage sense: 18650+ via 100k/100k divider to GPIO1 (ADC1_CH0) ----
-#define BATTERY_ADC_GPIO GPIO_NUM_1
 
-class Servo {
+// 舵机驱动：50Hz PWM，脉宽 0.5~2.5ms 对应 0~180 度
 public:
     void Init() {
         ledc_timer_config_t timer = {};
@@ -127,9 +132,9 @@ public:
         ESP_ERROR_CHECK(ledc_channel_config(&ch));
         SetAngle(90);
     }
-    // angle: 0..180, 90 = facing forward
+    // 角度 0~180，90 度为正前方
     void SetAngle(int angle) {
-        // Display + ToF are mounted on the servo: limit travel to protect cables
+        // 显示屏+激光装在舵机上，限位 20~160 度防止线缆被拧到极限
         if (angle < 20) angle = 20;
         if (angle > 160) angle = 160;
         angle_ = angle;
@@ -143,12 +148,12 @@ private:
     int angle_ = 90;
 };
 
-class MotorController {
+// ================= 小车主控制器 =================
 public:
     MotorController() {
-        // EEP is enabled by the J2 jumper on the DRV8833 module (no GPIO needed)
+        // DRV8833 的 EEP 已用模块 J2 跳线使能，不需要 GPIO
 
-        // LEDC PWM: 20 kHz (above audible range), 10-bit resolution
+        // 电机 PWM：20kHz（超声频段，电机不啸叫），10 位分辨率
         ledc_timer_config_t timer = {};
         timer.speed_mode = LEDC_LOW_SPEED_MODE;
         timer.timer_num = LEDC_TIMER_2;
@@ -170,28 +175,29 @@ public:
             ESP_ERROR_CHECK(ledc_channel_config(&ch));
         }
 
-        // Auto-stop timer so the car never runs away if the link drops
+        // 自动停车定时器：到时自动停，防止失联后小车一直跑
         esp_timer_create_args_t timer_args = {};
         timer_args.callback = &MotorController::OnStopTimer;
         timer_args.arg = this;
         timer_args.name = "motor_stop";
         ESP_ERROR_CHECK(esp_timer_create(&timer_args, &stop_timer_));
 
-        tof_.Init();
-        servo_.Init();
+        tof_.Init();      // 激光测距（同时建立 I2C 总线，INA219 共用）
+        servo_.Init();    // 舵机回正到 90 度
         gpio_config_t line_conf = {};
         line_conf.pin_bit_mask = (1ULL << LINE_LEFT_GPIO) | (1ULL << LINE_RIGHT_GPIO);
         line_conf.mode = GPIO_MODE_INPUT;
         line_conf.pull_up_en = GPIO_PULLUP_ENABLE;
         gpio_config(&line_conf);
         xTaskCreate(&MotorController::LineTask, "line_follow", 3072, this, 5, nullptr);
+        Ina219Init();
         xTaskCreate(&MotorController::CoulombTask, "coulomb", 3072, this, 4, nullptr);
         xTaskCreate(&MotorController::ObstacleTask, "obstacle", 3072, this, 5, nullptr);
         RegisterTools();
         ESP_LOGI("Motor", "DRV8833 ready");
     }
 
-    // speed: -100 (full reverse) .. 100 (full forward), per motor
+    // 左右电机速度：-100 全速后退 ~ 100 全速前进
     void SetMotors(int left, int right) {
         SetOne(LEDC_CHANNEL_4, LEDC_CHANNEL_5, left);
         SetOne(LEDC_CHANNEL_6, LEDC_CHANNEL_7, right);
@@ -203,7 +209,7 @@ public:
         SetMotors(0, 0);
     }
 
-    // Move with differential drive, auto-stop after duration_ms
+    // 差速行驶，duration_ms 毫秒后自动停车；手动控制会退出循迹模式
     void Move(int left, int right, int duration_ms) {
         line_following_ = false;
         moving_forward_ = (left > 0 && right > 0);
@@ -221,33 +227,34 @@ private:
     Servo servo_;
     volatile bool moving_forward_ = false;
     volatile bool line_following_ = false;
-    volatile float consumed_mah_ = 0;       // coulomb counting since last full charge
+    volatile float consumed_mah_ = 0;       // 自上次充满后累计消耗的电量（mAh）
     volatile float current_ma_ = 0;
-    static constexpr float kCapacityMah = 5000.0f;  // usable capacity of 5600mAh pack
+    static constexpr float kCapacityMah = 5000.0f;  // 电池包可用容量估算（标称 5600mAh）
 
-    // INA219 on shared I2C bus (SDA=17 SCL=2), addr 0x40, R100 shunt in 5V line
+    // INA219 电量检测：与激光共用 I2C 总线，地址 0x40，R100(0.1欧)采样电阻串在 5V 线上
+    i2c_master_dev_handle_t ina_dev_ = nullptr;
+    bool Ina219Init() {
+        if (!tof_.bus()) return false;
+        i2c_device_config_t cfg = {};
+        cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        cfg.device_address = 0x40;
+        cfg.scl_speed_hz = 400000;
+        return i2c_master_bus_add_device(tof_.bus(), &cfg, &ina_dev_) == ESP_OK;
+    }
     bool Ina219Read(uint8_t reg, uint16_t* out) {
-        i2c_cmd_handle_t cmd = i2c_cmd_link_create();
-        i2c_master_start(cmd);
-        i2c_master_write_byte(cmd, (0x40 << 1) | I2C_MASTER_WRITE, true);
-        i2c_master_write_byte(cmd, reg, true);
-        i2c_master_start(cmd);
-        i2c_master_write_byte(cmd, (0x40 << 1) | I2C_MASTER_READ, true);
+        if (!ina_dev_) return false;
         uint8_t buf[2];
-        i2c_master_read(cmd, buf, 2, I2C_MASTER_LAST_NACK);
-        i2c_master_stop(cmd);
-        esp_err_t err = i2c_master_cmd_begin(I2C_NUM_0, cmd, pdMS_TO_TICKS(50));
-        i2c_cmd_link_delete(cmd);
-        if (err != ESP_OK) return false;
+        if (i2c_master_transmit_receive(ina_dev_, &reg, 1, buf, 2, 100) != ESP_OK) return false;
         *out = (buf[0] << 8) | buf[1];
         return true;
     }
+    // 库仑计任务：每秒读一次电流，累计消耗电量（mAh）
     static void CoulombTask(void* arg) {
         auto* self = static_cast<MotorController*>(arg);
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(1000));
             uint16_t raw;
-            if (self->Ina219Read(0x01, &raw)) {  // shunt voltage, 10uV/LSB, 0.1 ohm
+            if (self->Ina219Read(0x01, &raw)) {  // 分流电压寄存器：10uV/LSB，0.1欧采样
                 float ma = (int16_t)raw * 0.1f;
                 if (ma < 0) ma = 0;
                 self->current_ma_ = ma;
@@ -256,7 +263,7 @@ private:
         }
     }
 
-    static void LineTask(void* arg) {
+    // 循迹任务：20ms 轮询左右传感器，差速修正方向
         auto* self = static_cast<MotorController*>(arg);
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -264,24 +271,24 @@ private:
             bool left_black = gpio_get_level(LINE_LEFT_GPIO) == LINE_BLACK_LEVEL;
             bool right_black = gpio_get_level(LINE_RIGHT_GPIO) == LINE_BLACK_LEVEL;
             if (left_black && right_black) {
-                self->SetMotors(0, 0);          // crossroad / finish line: stop
+                self->SetMotors(0, 0);          // 双压线：十字路口/终点，停车
             } else if (left_black) {
-                self->SetMotors(10, 55);        // drifted right: steer left
+                self->SetMotors(10, 55);        // 左压线说明车偏右，向左修正
             } else if (right_black) {
-                self->SetMotors(55, 10);        // drifted left: steer right
+                self->SetMotors(55, 10);        // 右压线说明车偏左，向右修正
             } else {
-                self->SetMotors(50, 50);        // on track: straight
+                self->SetMotors(50, 50);        // 都没压线：直行
             }
         }
     }
 
-    static void ObstacleTask(void* arg) {
+    // 避障任务：前进时 100ms 轮询激光距离，过近自动停车
         auto* self = static_cast<MotorController*>(arg);
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(100));
             if (!self->moving_forward_) continue;
             int mm = self->tof_.ReadMm();
-            if (mm > 0 && mm < 150) {  // obstacle within 15 cm: auto stop
+            if (mm > 0 && mm < 150) {  // 前方 15cm 内有障碍：自动停车
                 ESP_LOGW("Motor", "Obstacle at %d mm, stopping", mm);
                 self->Stop();
             }
@@ -296,14 +303,14 @@ private:
         if (speed > 100) speed = 100;
         if (speed < -100) speed = -100;
         uint32_t duty = (uint32_t)(abs(speed) * 1023 / 100);
-        // DRV8833: IN1=PWM, IN2=0 -> forward; IN1=0, IN2=PWM -> reverse
+        // DRV8833 逻辑：IN1=PWM、IN2=0 前进；IN1=0、IN2=PWM 后退
         ledc_set_duty(LEDC_LOW_SPEED_MODE, in1, speed >= 0 ? duty : 0);
         ledc_update_duty(LEDC_LOW_SPEED_MODE, in1);
         ledc_set_duty(LEDC_LOW_SPEED_MODE, in2, speed < 0 ? duty : 0);
         ledc_update_duty(LEDC_LOW_SPEED_MODE, in2);
     }
 
-    void RegisterTools() {
+    // 注册全部 MCP 语音工具（小智大模型通过这些工具控制小车）
         auto& mcp = McpServer::GetInstance();
         auto props = []() {
             return PropertyList({
