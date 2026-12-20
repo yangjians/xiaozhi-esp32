@@ -105,6 +105,9 @@ private:
 #define LINE_RIGHT_GPIO GPIO_NUM_9
 #define LINE_BLACK_LEVEL 1
 
+// ---- Battery voltage sense: 18650+ via 100k/100k divider to GPIO1 (ADC1_CH0) ----
+#define BATTERY_ADC_GPIO GPIO_NUM_1
+
 class Servo {
 public:
     void Init() {
@@ -343,6 +346,25 @@ private:
                 line_following_ = p["enable"].value<bool>();
                 if (!line_following_) Stop();
                 return true;
+            });
+        mcp.AddTool("self.car.battery",
+            "Get the car battery voltage and estimated remaining percentage.",
+            PropertyList(),
+            [this](const PropertyList&) -> ReturnValue {
+                adc_oneshot_unit_handle_t adc = nullptr;
+                adc_oneshot_unit_init_cfg_t unit_cfg = {.unit_id = ADC_UNIT_1};
+                if (adc_oneshot_new_unit(&unit_cfg, &adc) != ESP_OK) return std::string("{\"error\":\"adc init failed\"}");
+                adc_oneshot_chan_cfg_t chan_cfg = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
+                adc_oneshot_config_channel(adc, ADC_CHANNEL_0, &chan_cfg);
+                int raw = 0, sum = 0;
+                for (int i = 0; i < 16; i++) { adc_oneshot_read(adc, ADC_CHANNEL_0, &raw); sum += raw; }
+                adc_oneshot_del_unit(adc);
+                float v = (sum / 16.0f) / 4095.0f * 3.3f * 2.0f;  // 100k/100k divider
+                int pct = (int)((v - 3.0f) / 1.2f * 100);
+                if (pct < 0) pct = 0; if (pct > 100) pct = 100;
+                char buf[96];
+                snprintf(buf, sizeof(buf), "{\"voltage\":%.2f,\"percent\":%d}", v, pct);
+                return std::string(buf);
             });
         mcp.AddTool("self.car.stop",
             "Stop the car immediately.",
