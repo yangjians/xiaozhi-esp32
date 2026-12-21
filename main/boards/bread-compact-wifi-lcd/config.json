@@ -3,9 +3,10 @@
     "target": "esp32s3",
     "builds": [
         {
-            "name": "bread-compact-wifi-lcd-240x240",
+            "name": "bread-compact-wifi-lcd-240x320",
             "sdkconfig_append": [
-                "CONFIG_LCD_ST7789_240X240=y"
+                "CONFIG_LCD_ST7789_240X320=y",
+                "CONFIG_USE_WECHAT_MESSAGE_STYLE=y"
             ]
         }
     ]

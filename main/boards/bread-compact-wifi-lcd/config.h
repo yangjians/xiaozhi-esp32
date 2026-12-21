@@ -47,8 +47,9 @@
 #define LCD_TYPE_ST7789_SERIAL
 #define DISPLAY_WIDTH   240
 #define DISPLAY_HEIGHT  320
-#define DISPLAY_MIRROR_X false
-#define DISPLAY_MIRROR_Y false
+// 2.0 寸屏实物安装方向为倒置，X/Y 同时镜像等效旋转 180 度
+#define DISPLAY_MIRROR_X true
+#define DISPLAY_MIRROR_Y true
 #define DISPLAY_SWAP_XY false
 #define DISPLAY_INVERT_COLOR    true
 #define DISPLAY_RGB_ORDER  LCD_RGB_ELEMENT_ORDER_RGB
