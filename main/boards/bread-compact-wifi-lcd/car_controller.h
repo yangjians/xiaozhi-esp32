@@ -36,9 +36,14 @@ private:
     BatteryMonitor battery_;
     volatile bool line_following_ = false;
 
+    static constexpr int DEFAULT_DRIVE_SPEED = 80;
+    static constexpr int DEFAULT_DRIVE_DURATION_MS = 1000;
+    static constexpr int DEFAULT_TURN_DURATION_MS = 500;
+
     // 手动行驶（会退出循迹模式）
     void Drive(int left, int right, int duration_ms) {
         line_following_ = false;
+        ESP_LOGI("Car", "Drive left=%d right=%d duration_ms=%d", left, right, duration_ms);
         motor_.Move(left, right, duration_ms);
     }
     // 循迹任务：20ms 轮询左右传感器，差速修正方向
@@ -76,39 +81,39 @@ private:
     // 注册全部 MCP 语音工具（小智大模型通过这些工具控制小车）
     void RegisterTools() {
         auto& mcp = McpServer::GetInstance();
-        auto props = []() {
+        auto props = [](int default_duration_ms) {
             return PropertyList({
-                Property("speed", kPropertyTypeInteger, 10, 100),
-                Property("duration_ms", kPropertyTypeInteger, 100, 10000),
+                Property("speed", kPropertyTypeInteger, DEFAULT_DRIVE_SPEED, 10, 100),
+                Property("duration_ms", kPropertyTypeInteger, default_duration_ms, 100, 10000),
             });
         };
         mcp.AddTool("self.car.forward",
-            "Drive the car forward. speed: 10-100 percent, duration_ms: how long to move in milliseconds.",
-            props(),
+            "Drive the car forward, including simple requests like 往前走. Defaults to 80% speed for 1000 ms if omitted. Use explicitly requested speed and duration when given.",
+            props(DEFAULT_DRIVE_DURATION_MS),
             [this](const PropertyList& p) -> ReturnValue {
                 int s = p["speed"].value<int>();
                 Drive(s, s, p["duration_ms"].value<int>());
                 return true;
             });
         mcp.AddTool("self.car.backward",
-            "Drive the car backward. speed: 10-100 percent, duration_ms: how long to move in milliseconds.",
-            props(),
+            "Drive the car backward, including simple requests like 往后走. Defaults to 80% speed for 1000 ms if omitted. Use explicitly requested speed and duration when given.",
+            props(DEFAULT_DRIVE_DURATION_MS),
             [this](const PropertyList& p) -> ReturnValue {
                 int s = p["speed"].value<int>();
                 Drive(-s, -s, p["duration_ms"].value<int>());
                 return true;
             });
         mcp.AddTool("self.car.turn_left",
-            "Turn the car left in place. speed: 10-100 percent, duration_ms: how long to turn in milliseconds.",
-            props(),
+            "Turn the car left in place. Defaults to 80% speed for 500 ms if omitted. Use explicitly requested speed and duration when given.",
+            props(DEFAULT_TURN_DURATION_MS),
             [this](const PropertyList& p) -> ReturnValue {
                 int s = p["speed"].value<int>();
                 Drive(-s, s, p["duration_ms"].value<int>());
                 return true;
             });
         mcp.AddTool("self.car.turn_right",
-            "Turn the car right in place. speed: 10-100 percent, duration_ms: how long to turn in milliseconds.",
-            props(),
+            "Turn the car right in place. Defaults to 80% speed for 500 ms if omitted. Use explicitly requested speed and duration when given.",
+            props(DEFAULT_TURN_DURATION_MS),
             [this](const PropertyList& p) -> ReturnValue {
                 int s = p["speed"].value<int>();
                 Drive(s, -s, p["duration_ms"].value<int>());
