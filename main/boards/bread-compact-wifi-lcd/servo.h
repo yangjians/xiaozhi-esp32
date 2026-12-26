@@ -21,7 +21,7 @@ public:
         ledc_channel_config_t ch = {};
         ch.gpio_num = SERVO_GPIO;
         ch.speed_mode = LEDC_LOW_SPEED_MODE;
-        ch.channel = kServoChannel;
+        ch.channel = SERVO_CHANNEL;
         ch.timer_sel = LEDC_TIMER_3;
         ch.duty = 0;
         ESP_ERROR_CHECK(ledc_channel_config(&ch));
@@ -34,12 +34,12 @@ public:
         angle_ = angle;
         uint32_t pulse_us = 500 + (uint32_t)angle * 2000 / 180;  // 0.5~2.5ms
         uint32_t duty = pulse_us * 16384 / 20000;
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, kServoChannel, duty);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, kServoChannel);
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, SERVO_CHANNEL, duty);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, SERVO_CHANNEL);
     }
     int angle() const { return angle_; }
 private:
     // CH0 留给屏幕背光，CH4~7 用于左右电机。
-    static constexpr ledc_channel_t kServoChannel = LEDC_CHANNEL_1;
+    static constexpr ledc_channel_t SERVO_CHANNEL = LEDC_CHANNEL_1;
     int angle_ = 90;
 };
