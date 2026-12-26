@@ -10,6 +10,14 @@
 #include "motor_controller.h"
 #include "led/single_led.h"
 
+#if defined(CONFIG_LCD_ST7789_240X320) && defined(CONFIG_LANGUAGE_ZH_CN) && \
+    defined(CONFIG_USE_WECHAT_MESSAGE_STYLE)
+#include "beijing_display.h"
+using BoardDisplay = BeijingDisplay;
+#else
+using BoardDisplay = SpiLcdDisplay;
+#endif
+
 #include <esp_log.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_vendor.h>
@@ -119,8 +127,9 @@ private:
 #ifdef  LCD_TYPE_GC9A01_SERIAL
         panel_config.vendor_config = &gc9107_vendor_config;
 #endif
-        display_ = new SpiLcdDisplay(panel_io, panel,
-                                    DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_ =
+            new BoardDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X,
+                             DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
     void InitializeButtons() {

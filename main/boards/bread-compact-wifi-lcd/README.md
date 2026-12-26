@@ -1,0 +1,99 @@
+# ESP32-S3 小车 · 中文唤醒与北京天气屏
+
+本指南适用于 Windows PowerShell 和 VS Code，板型为 `bread-compact-wifi-lcd`。先核对 [引脚定义](config.h) 和 [构建配置](config.json)。同为 ESP32-S3 的其他板型可能使用不同的屏幕、引脚和分区。
+
+| 项目 | 本板配置 |
+| --- | --- |
+| 芯片与存储 | ESP32-S3，16 MB Flash，八线 PSRAM |
+| 屏幕 | ST7789，240 × 320 竖屏，微信聊天样式 |
+| 语音 | 简体中文，AFE 唤醒，唤醒词“你好小智” |
+| 待机页 | 设备本地时间、日期、星期、北京气温和天气动效 |
+| 电机 | DRV8833，AIN1 / AIN2 接 GPIO14 / GPIO13，BIN1 / BIN2 接 GPIO12 / GPIO11 |
+
+## 1. 准备环境
+
+安装 Git、ESP-IDF 及 ESP32-S3 工具链。推荐 ESP-IDF `release/v6.1`，最低版本为 6.0.1。使用 VS Code 的 PowerShell 终端，打开工程根目录。首次下载可执行以下命令，已有仓库可跳过。
+
+```powershell
+git clone --recursive https://github.com/yangjians/xiaozhi-esp32.git
+Set-Location .\xiaozhi-esp32
+```
+
+在同一个终端中加载环境。把示例 SDK 路径改成实际安装位置。已打开 ESP-IDF 终端的用户可直接检查版本。
+
+```powershell
+. D:\esp\esp-idf-v6.1\export.ps1
+idf.py --version
+python -m esptool version
+```
+
+若系统盘空间紧张，可在编译前将临时文件和缓存放到空间充足的磁盘。以下设置仅影响当前终端及其子进程。
+
+```powershell
+$env:TEMP = (New-Item -ItemType Directory -Force D:\esp\xiaozhi-temp).FullName
+$env:TMP = $env:TEMP
+$env:CCACHE_DIR = 'D:\esp\xiaozhi-ccache'
+$env:PYTHONUTF8 = '1'
+```
+
+## 2. 编译中文唤醒固件
+
+在工程根目录执行。脚本会重新生成本地构建配置，首次构建需要联网下载依赖。
+
+```powershell
+python scripts/build.py bread-compact-wifi-lcd --name bread-compact-wifi-lcd --language zh-CN --wake-word nihaoxiaozhi --zip
+if ($LASTEXITCODE -ne 0) { throw '编译失败，请先检查日志' }
+Get-Item .\build\merged-binary.bin
+Get-FileHash .\build\merged-binary.bin -Algorithm SHA256
+```
+
+用下面的命令核对配置，六项都应以 `=y` 结尾。
+
+```powershell
+Select-String -Path sdkconfig -Pattern '^CONFIG_(BOARD_TYPE_BREAD_COMPACT_WIFI_LCD|LCD_ST7789_240X320|LANGUAGE_ZH_CN|USE_WECHAT_MESSAGE_STYLE|USE_AFE_WAKE_WORD|SR_WN_WN9_NIHAOXIAOZHI_TTS)=y$'
+```
+
+- 完整镜像为 `build/merged-binary.bin`，包含引导程序、分区表、OTA 初始数据、应用和语音资源。
+- 带 `--zip` 的构建会在 `releases/` 生成版本压缩包。烧录前先解压。
+- 仅修改源码且板型、配置未变时，可执行 `idf.py build merge-bin` 增量编译。此命令不更新旧 ZIP，请使用新生成的 BIN。
+
+## 3. 连接与烧录
+
+先将小车架空，确保车轮能自由转动。用 USB 数据线连接开发板，关闭其他串口监视器。执行以下命令查看端口，将示例中的 `COM4` 换成实际端口。
+
+```powershell
+python -m serial.tools.list_ports -v
+$port = 'COM4'
+python -m esptool --chip esp32s3 --port $port flash-id
+```
+
+确认芯片和 Flash 容量匹配后再继续。**完整镜像写入会覆盖镜像范围内的原有数据，包括可能保存配网和激活信息的 NVS。** 先备份需要保留的数据，准备好重新配网。使用 esptool 5.x 将完整镜像写到 `0x0`，不要将单独的 `xiaozhi.bin` 写到此地址。
+
+```powershell
+python -m esptool --chip esp32s3 --port $port --baud 460800 write-flash 0x0 .\build\merged-binary.bin
+```
+
+等待写入和校验成功。若未自动重启，按一下 RST。需要保留已有 NVS 且分区布局一致时，也可以在同一构建环境中使用 `idf.py -p $port flash` 按分区写入。两种方式选一种即可。
+
+## 4. 启动与验收
+
+```powershell
+idf.py -p $port monitor
+```
+
+按 RST 查看启动日志，按 `Ctrl+]` 退出。根据屏幕提示完成 Wi-Fi 配网和设备激活。
+
+1. 等待联网校时。待机页应显示本地时间、日期和星期。时间沿用设备的校时设置，天气地点固定为北京。
+2. 检查北京气温和动效。设备通过 HTTPS 请求 [Open-Meteo](https://open-meteo.com/en/docs) 的北京坐标天气，无需填写密钥。待机时每 15 分钟更新，失败后显示“天气暂不可用”，约 1 分钟后重试。
+3. 说“你好小智”，确认切换到对话界面。结束对话后应回到天气页。
+4. 如装有电机，保持车轮悬空并清空车前障碍物。说“控制小车以百分之五十的速度前进一秒钟”，检查转向及自动停止。前方测距小于 15 厘米时会触发停车。确认功能后再落地测试。
+
+## 5. 常见问题
+
+| 现象 | 检查方法 |
+| --- | --- |
+| `No space left on device` 或 `Failed to run kconfgen` | 打开 `build/log/` 下同编号的 stdout 和 stderr 文件，检查工程盘及临时目录所在磁盘的剩余空间。按第 1 节调整路径后重编。 |
+| 一直显示 `Connecting...` | 按住 BOOT，短按 RST，松开 BOOT，重新检查串口号后重试。传输不稳定可降至 115200 波特率。 |
+| 仍显示笑脸 | 确认设备处于待机状态，核对第 2 节配置、BIN 时间戳和烧录端口，排除误用旧 ZIP。 |
+| 时钟正常但天气不可用 | 检查设备网络能否解析并访问 `api.open-meteo.com`。天气逻辑见 [beijing_display.h](beijing_display.h)。 |
+| 小车回答了但电机不转 | 检查启动日志中的 `DRV8833 ready`、`self.car.forward` 注册信息以及 `Obstacle at` 停车提示。工具注册不代表已执行，另需核对电机供电、共地和 [驱动引脚](motor_driver.h)。 |
