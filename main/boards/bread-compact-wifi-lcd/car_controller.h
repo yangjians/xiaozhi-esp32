@@ -62,7 +62,6 @@ private:
     bool line_following_ = false;
     bool scan_in_progress_ = false;
     bool remote_control_available_ = false;
-    bool continuous_forward_ = false;
 
     static constexpr int DEFAULT_DRIVE_SPEED = 80;
     static constexpr int DEFAULT_DRIVE_DURATION_MS = 1000;
@@ -73,7 +72,6 @@ private:
 
     void StopLocked() {
         line_following_ = false;
-        continuous_forward_ = false;
         motor_.Stop();
     }
 
@@ -87,34 +85,47 @@ private:
             return std::unexpected("Duration must be 0 (continuous forward) or 100-10000 ms");
         }
         const bool continuous = duration_ms == 0;
-        if (continuous) {
-            // 激光装在可旋转的头部，持续前进时应保持朝前。
-            if (left <= 0 || right <= 0) return std::unexpected("Only forward supports continuous driving");
+        const bool forward = left > 0 && right > 0;
+        if (continuous && !forward) return std::unexpected("Only forward supports continuous driving");
+        if (forward) {
+            ESP_LOGI("Car", "Forward requested duration_ms=%d speed=%d", duration_ms, left);
+            // 激光装在头部。前进前检查朝向及测距，防止先启动再发现近障。
             if (!servo_.AtTarget() || servo_.angle() != 90) {
                 StopLocked();
                 servo_.MoveTo(90);
                 return std::unexpected("Head is returning to center; retry when it is stable");
             }
-            bool fresh = false;
-            int mm = ReadDistance(&fresh);
-            if (!fresh || (mm > 0 && mm < OBSTACLE_STOP_DISTANCE_MM)) {
-                StopLocked();
-                return std::unexpected("Cannot drive continuously: obstacle or range sensor unavailable");
+            auto reading = ReadDistance();
+            if (StopForRangeLocked(reading)) {
+                if (reading.error) return std::unexpected("Range unavailable; do not report a distance");
+                return std::unexpected("Obstacle detected at " + std::to_string(reading.mm) + " mm");
             }
         }
         StopLocked();
         if (!motor_.Move(left, right, duration_ms)) return std::unexpected("Unable to start motor timer");
-        continuous_forward_ = continuous;
         ESP_LOGI("Car", "Drive left=%d right=%d duration_ms=%d (%s)", left, right,
                  duration_ms, continuous ? "continuous" : "timed");
         return ReturnValue(true);
     }
 
-    int ReadDistance(bool* fresh = nullptr) {
+    TofSensor::Reading ReadDistance() {
         std::lock_guard lock(tof_mutex_);
-        int mm = tof_.ReadMm();
-        if (fresh != nullptr) *fresh = tof_.HasFreshReading();
-        return mm;
+        return tof_.Read();
+    }
+
+    bool StopForRangeLocked(const TofSensor::Reading& reading) {
+        if (reading.error) {
+            StopLocked();
+            ESP_LOGW("Car", "Range fault: %s, stopped", reading.error);
+            return true;
+        }
+        if (reading.mm > 0 && reading.mm < OBSTACLE_STOP_DISTANCE_MM) {
+            StopLocked();
+            ESP_LOGW("Car", "Obstacle at %d mm, stopped (raw_status=%d)",
+                     reading.mm, reading.raw_status);
+            return true;
+        }
+        return false;
     }
 
     ToolResult Scan(int speed_dps) {
@@ -137,7 +148,7 @@ private:
             vTaskDelay(pdMS_TO_TICKS(450));
             ReadDistance();
             vTaskDelay(pdMS_TO_TICKS(120));
-            d[i] = ReadDistance();
+            d[i] = ReadDistance().mm;
         }
         servo_.MoveTo(90, speed_dps);
         if (!servo_.WaitForTarget()) completed = false;
@@ -180,17 +191,10 @@ private:
                 std::lock_guard lock(self->control_mutex_);
                 if (self->scan_in_progress_ || !self->motor_.moving_forward()) continue;
             }
-            bool fresh = false;
-            int mm = self->ReadDistance(&fresh);
+            auto reading = self->ReadDistance();
             std::lock_guard lock(self->control_mutex_);
             if (self->scan_in_progress_ || !self->motor_.moving_forward()) continue;
-            if (mm > 0 && mm < OBSTACLE_STOP_DISTANCE_MM) {
-                ESP_LOGW("Car", "Obstacle at %d mm, stopping", mm);
-                self->StopLocked();
-            } else if (self->continuous_forward_ && !fresh) {
-                ESP_LOGW("Car", "Range sensor unavailable, stopping continuous drive");
-                self->StopLocked();
-            }
+            self->StopForRangeLocked(reading);
         }
     }
     // 注册全部 MCP 语音工具（小智大模型通过这些工具控制小车）
@@ -203,11 +207,11 @@ private:
             });
         };
         mcp.AddTool("self.car.forward",
-            "Drive forward. For ordinary 往前走, omit duration_ms (1000 ms). "
-            "For 一直往前走, 一直走, 持续前进, 不要停, or keep going until stopped, "
-            "MUST set duration_ms=0; it means continuous driving until self.car.stop, safety stop "
-            "or control connection loss. For a requested time use 100-10000 milliseconds (5 seconds=5000). "
-            "Speed defaults to 80 percent; use the requested speed (e.g. 50) when given.",
+            "前进。明确时长优先，即使有“一直/持续”也按秒数乘1000传 duration_ms。"
+            "持续前进10秒、一直往前走十秒均传 duration_ms=10000，5秒传5000。"
+            "定时范围100-10000毫秒，超出请询问。仅明确要求持续且没有时长（一直走、走到我叫停）才传0。"
+            "普通往前走省略时长，默认1000毫秒。speed 为百分比，默认80。"
+            "成功仅表示启动，不能据此声称已走完或推测障碍距离。",
             props(DEFAULT_DRIVE_DURATION_MS, 0),
             [this](const PropertyList& p) -> ToolResult {
                 int s = p["speed"].value<int>();
@@ -235,14 +239,18 @@ private:
                 return Drive(s, -s, p["duration_ms"].value<int>());
             });
         mcp.AddTool("self.car.get_distance",
-            "Measure the distance to the obstacle in front of the car, in millimeters. Returns -1 if out of range.",
+            "Measure along the head direction in mm. -1 means no target in range. Never invent a distance on error.",
             PropertyList(),
             [this](const PropertyList&) -> ToolResult {
                 std::lock_guard lock(control_mutex_);
                 if (scan_in_progress_ || !servo_.AtTarget()) {
                     return std::unexpected("Laser is scanning or turning; wait until it is stable");
                 }
-                return ReturnValue(ReadDistance());
+                auto reading = ReadDistance();
+                if (motor_.moving_forward()) StopForRangeLocked(reading);
+                if (reading.error) return std::unexpected("Range unavailable; do not report a distance");
+                ESP_LOGI("Car", "Distance mm=%d raw_status=%d", reading.mm, reading.raw_status);
+                return ReturnValue(reading.mm);
             });
         auto servo_speed = []() {
             return Property("speed_dps", kPropertyTypeInteger, Servo::DEFAULT_SPEED_DPS,
@@ -255,7 +263,7 @@ private:
             [this](const PropertyList& p) -> ToolResult {
                 std::lock_guard lock(control_mutex_);
                 if (scan_in_progress_) return std::unexpected("Car is scanning; wait until the scan completes");
-                if (continuous_forward_ && p["angle"].value<int>() != 90) {
+                if ((motor_.moving_forward() || line_following_) && p["angle"].value<int>() != 90) {
                     StopLocked();  // 头部转向前停车，避免失去正前方避障。
                 }
                 servo_.MoveTo(p["angle"].value<int>(), p["speed_dps"].value<int>());
@@ -300,6 +308,7 @@ private:
             [this](const PropertyList&) -> ReturnValue {
                 std::lock_guard lock(control_mutex_);
                 StopLocked();
+                ESP_LOGI("Car", "Stopped by self.car.stop");
                 return true;
             });
     }

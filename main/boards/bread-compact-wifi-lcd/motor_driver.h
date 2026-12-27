@@ -104,6 +104,7 @@ private:
             esp_timer_get_time() >= self->stop_deadline_us_) {
             self->stop_deadline_us_ = 0;
             self->SetMotorsLocked(0, 0);
+            ESP_LOGI("Motor", "Timed move completed");
         }
     }
     void SetOne(ledc_channel_t in1, ledc_channel_t in2, int speed) {
