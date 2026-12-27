@@ -20,7 +20,7 @@ class CarController {
 public:
     CarController() {
         motor_.Init();
-        tof_.Init();
+        const bool tof_ready = tof_.Init();
         servo_.Init();
         line_.Init();
         battery_.Init();
@@ -28,7 +28,7 @@ public:
         ESP_ERROR_CHECK(xTaskCreate(&CarController::ObstacleTask, "obstacle", 3072,
                                     this, 5, nullptr) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
         RegisterTools();
-        ESP_LOGI("Car", "all modules ready");
+        if (!tof_ready) ESP_LOGW("Car", "ToF init failed; forward drive unavailable");
     }
     // 网络断开时立即停车，重连后只接受新的行驶指令，不恢复旧指令。
     void SetRemoteControlAvailable(bool available) {
@@ -185,16 +185,25 @@ private:
     // 避障任务：前进时 100ms 轮询激光距离，15cm 内自动停车
     static void ObstacleTask(void* arg) {
         auto* self = static_cast<CarController*>(arg);
+        int64_t next_log_us = 0;
         while (true) {
             vTaskDelay(pdMS_TO_TICKS(100));
             {
                 std::lock_guard lock(self->control_mutex_);
-                if (self->scan_in_progress_ || !self->motor_.moving_forward()) continue;
+                if (self->scan_in_progress_) continue;
             }
             auto reading = self->ReadDistance();
-            std::lock_guard lock(self->control_mutex_);
-            if (self->scan_in_progress_ || !self->motor_.moving_forward()) continue;
-            self->StopForRangeLocked(reading);
+            {
+                std::lock_guard lock(self->control_mutex_);
+                if (self->scan_in_progress_) continue;
+                if (self->motor_.moving_forward()) self->StopForRangeLocked(reading);
+            }
+            const auto now = esp_timer_get_time();
+            if (!reading.error && now >= next_log_us) {
+                ESP_LOGI("ToF", "mm=%d raw_status=%d raw_mm=%d angle=%d",
+                         reading.mm, reading.raw_status, reading.raw_mm, self->servo_.angle());
+                next_log_us = now + 1000000;
+            }
         }
     }
     // 注册全部 MCP 语音工具（小智大模型通过这些工具控制小车）

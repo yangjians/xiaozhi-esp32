@@ -120,3 +120,11 @@ idf.py -p $port monitor
 | 仍显示笑脸 | 确认设备处于待机状态，核对第 2 节配置、BIN 时间戳和烧录端口，排除误用旧 ZIP。 |
 | 时钟正常但天气不可用 | 检查设备网络能否解析并访问 `api.open-meteo.com`。天气逻辑见 [beijing_display.h](beijing_display.h)。 |
 | 小车回答了但电机不转 | 检查启动日志中的 `DRV8833 ready`、`self.car.forward` 注册信息以及 `Obstacle at` 停车提示。工具注册不代表已执行，另需核对电机供电、共地和 [驱动引脚](motor_driver.h)。 |
+
+## 6. VL53L0X 串口检查
+
+保持 SDA=GPIO17、SCL=GPIO2。启动时读取出厂 SPAD 位图、加载默认调参表，执行 VHV 和相位校准后进入连续测距。单次预算约 33 ms，控制器每 100 ms 轮询一次，扫描期间由扫描任务读取。初始化任一步失败时检查日志中的阶段名，排查后断电重启。
+
+架空履带并将头部回正，打开串口监视器，无需语音调用。正常时约每秒显示一次 ToF 日志。将平整纸板分别放在探头前 30 cm 和 50 cm 处，观察 mm 是否随距离变化。angle 是舵机指令角度，没有实际位置反馈。mm=-1 代表无有效距离，故障日志里的 raw_mm 仅用于排查。有效读数小于 150 mm 仍立即触发停车，不等待多次确认。启动校准不包含外壳串扰或距离偏移标定。
+
+初始化流程参考 [Pololu VL53L0X](https://github.com/pololu/vl53l0x-arduino) 和 ST API，分发固件时请一并附上 [许可声明](VL53L0X_LICENSE.txt)。
