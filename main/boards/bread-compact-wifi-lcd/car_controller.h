@@ -92,9 +92,16 @@ private:
     static constexpr int SIDE_CLEARANCE_MM = 180;
     static constexpr int AUTO_TURN_MS = 400;
     static constexpr int AUTO_TURN_SPEED = 65;
+    // 开环差速转向没有编码器，实际转角受地面摩擦和电池电压影响，
+    // 一次 400ms 往往转不够对准空方向。增量转向+回正复检自适应：
+    // 复检仍有障碍就同方向再转一次，同一障碍最多转 3 次（含首次），
+    // 防原地无限打转；3 次后仍有障碍停车收工。
+    static constexpr int MAX_TURN_ATTEMPTS = 3;
     int cruise_speed_ = 0;
     int left_mm_ = 0;
     bool turn_left_ = false;
+    // 本次避障已执行的转向次数；每次新遇障扫描选向时清零。
+    int turn_attempts_ = 0;
     int64_t cruise_end_us_ = 0;
     int64_t head_timeout_us_ = 0;
     int64_t settled_us_ = 0;
@@ -113,6 +120,25 @@ private:
         if (notify_) notify_(reason);
     }
 
+    // 执行一次差速转向并进入 Turning 状态，首次转向与复检重试共用。
+    // 调用方须持有 control_mutex_；停车/断网/手动接管经 StopLocked 把
+    // cruise_ 置 Off 并递增 epoch，本函数不会在取消后被调用到。
+    void StartTurnLocked(int64_t now) {
+        // 剩余巡航时间不够完成一次转向就正常结束，不半途而废。
+        if (cruise_end_us_ - now <= AUTO_TURN_MS * 1000LL) {
+            return EndCruiseLocked("巡航结束");
+        }
+        // 没有编码器，短时差速转向，不假定实际转过的角度。
+        int s = turn_left_ ? -AUTO_TURN_SPEED : AUTO_TURN_SPEED;
+        if (!motor_.Move(s, -s, AUTO_TURN_MS)) {
+            return EndCruiseLocked("转向失败，已停车");
+        }
+        ++turn_attempts_;
+        cruise_ = Cruise::Turning;
+        ESP_LOGI("Car", "Cruise turn=%s attempt=%d/%d",
+                 turn_left_ ? "left" : "right", turn_attempts_, MAX_TURN_ATTEMPTS);
+    }
+
     ToolResult StartCruise(int speed) {
         std::lock_guard lock(control_mutex_);
         if (!remote_control_available_ || scan_in_progress_ || recovering_) {
@@ -122,6 +148,7 @@ private:
             return std::unexpected("正在巡航，未延长计时");
         }
         StopLocked();
+        turn_attempts_ = 0;
         cruise_speed_ = speed;
         cruise_end_us_ = esp_timer_get_time() + CONTINUOUS_FORWARD_MS * 1000LL;
         AimLocked(Cruise::Front, 90);
@@ -146,12 +173,7 @@ private:
             if (now < settled_us_) return;
         }
         if (cruise_ == Cruise::Center) {
-            // 没有编码器，短时差速转向，不假定实际转过的角度。
-            if (cruise_end_us_ - now <= AUTO_TURN_MS * 1000LL) return EndCruiseLocked("巡航结束");
-            int s = turn_left_ ? -AUTO_TURN_SPEED : AUTO_TURN_SPEED;
-            if (!motor_.Move(s, -s, AUTO_TURN_MS)) return EndCruiseLocked("转向失败，已停车");
-            cruise_ = Cruise::Turning;
-            ESP_LOGI("Car", "Cruise turn=%s", turn_left_ ? "left" : "right");
+            StartTurnLocked(now);
             return;
         }
 
@@ -178,7 +200,7 @@ private:
             // 无回波（mm<0）是超量程，按通畅处理，等效大距离参与比较和选向，
             // 与前方障碍判断（mm>0 才算障碍）保持一致；只有真实读数 <180mm
             // 才算空间不足。已知取舍：黑色吸光面、玻璃也可能无回波被误判通畅，
-            // 转向后回正复检前方仍有障碍会停车兜底。
+            // 转向后回正复检、增量重试转向兜底。
             constexpr int NO_ECHO_CLEAR_MM = 2000;
             const int left_clear_mm = left_mm_ < 0 ? NO_ECHO_CLEAR_MM : left_mm_;
             const int right_clear_mm = r.mm < 0 ? NO_ECHO_CLEAR_MM : r.mm;
@@ -187,12 +209,23 @@ private:
             }
             // 两侧都无回波时 left==right，>= 使默认选左侧转，避免原地纠结。
             turn_left_ = left_clear_mm >= right_clear_mm;
+            turn_attempts_ = 0;  // 新一次避障，转向次数重新计
             AimLocked(Cruise::Center, 90);
             return;
         }
         if (r.mm > 0 && r.mm < OBSTACLE_STOP_DISTANCE_MM) {
             motor_.Stop();
-            if (cruise_ == Cruise::Recheck) return EndCruiseLocked("转向后仍有障碍，已停车");
+            if (cruise_ == Cruise::Recheck) {
+                // 转向角度不足仍对着障碍：同方向再转一次再复检，
+                // 头部已在正前方，直接转向，不用重新扫描选向。
+                if (turn_attempts_ < MAX_TURN_ATTEMPTS) {
+                    ESP_LOGI("Car", "Cruise recheck obstacle=%d mm, retry turn %d/%d",
+                             r.mm, turn_attempts_ + 1, MAX_TURN_ATTEMPTS);
+                    StartTurnLocked(esp_timer_get_time());
+                    return;
+                }
+                return EndCruiseLocked("转向重试3次后仍有障碍，已停车");
+            }
             ESP_LOGI("Car", "Cruise obstacle=%d mm, scanning", r.mm);
             AimLocked(Cruise::Left, 0);  // 正左
             return;
