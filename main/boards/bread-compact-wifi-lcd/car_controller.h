@@ -4,6 +4,7 @@
 // 语音工具：前进/后退/左转/右转/停、测距、摇头、扫描、可选循迹开关、电量查询
 #pragma once
 #include <cstdio>
+#include <cstring>
 #include <expected>
 #include <mutex>
 #include <string>
@@ -69,6 +70,7 @@ private:
     bool checking_range_ = false;
     bool recovering_ = false;
     bool range_fault_ = false;
+    const char* range_warning_ = nullptr;
     uint32_t motion_epoch_ = 0;
 
     // 当前底盘未安装 TCRT5000，不配置 GPIO8/9，也不向模型提供循迹工具。
@@ -136,7 +138,7 @@ private:
         ESP_LOGI("Car", "Drive left=%d right=%d duration_ms=%d (%s)", left, right,
                  duration_ms, duration_ms == CONTINUOUS_FORWARD_MS ? "continuous" : "timed");
         if (forward && range_fault_) {
-            return ReturnValue(std::string("已启动，激光测距故障，当前无法避障，请随时准备停车。"));
+            return ReturnValue(std::string("已启动。") + range_warning_ + "当前无法确认障碍距离，请随时准备停车。");
         }
         return ReturnValue(true);
     }
@@ -146,12 +148,26 @@ private:
         return tof_.Read();
     }
 
+    // 只改变 MCP 解释，不将弱回波当作道路畅通，也不改变停车判据。
+    static const char* RangeMessage(const TofSensor::Reading& r) {
+        if (!r.error) return r.mm < 0 ? "量程内未检测到目标，可能距离较远。" : "测距成功";
+        if (std::strcmp(r.error, "not_initialized") == 0) return "测距模块未初始化。";
+        if (std::strncmp(r.error, "i2c_", 4) == 0) return "测距模块通信异常。";
+        if (r.raw_status >= 1 && r.raw_status <= 3) return "测距模块报告硬件异常。";
+        if (r.raw_status == 4 || r.raw_status == 5 || r.raw_status == 6 ||
+            r.raw_status == 7 || r.raw_status == 9) {
+            return "这次没测准，可能距离太远或反射信号不稳定。";
+        }
+        return "这次没有得到可靠的距离读数。";
+    }
+
     bool StopForRangeLocked(const TofSensor::Reading& reading) {
         if (reading.error) {
             if (!range_fault_) {
                 ESP_LOGW("Car", "Range fault: %s raw_status=%d raw_mm=%d; driving without obstacle detection",
                          reading.error, reading.raw_status, reading.raw_mm);
             }
+            range_warning_ = RangeMessage(reading);
             range_fault_ = true;
             return false;
         }
@@ -176,7 +192,7 @@ private:
             scan_in_progress_ = true;
             StopLocked();
         }
-        int d[3] = {};
+        TofSensor::Reading d[3] = {};
         const int angles[3] = {30, 90, 150};
         bool completed = true;
         for (int i = 0; i < 3; i++) {
@@ -189,7 +205,7 @@ private:
             vTaskDelay(pdMS_TO_TICKS(450));
             ReadDistance();
             vTaskDelay(pdMS_TO_TICKS(120));
-            d[i] = ReadDistance().mm;
+            d[i] = ReadDistance();
         }
         servo_.MoveTo(90, speed_dps);
         if (!servo_.WaitForTarget()) completed = false;
@@ -199,9 +215,12 @@ private:
             scan_in_progress_ = false;
         }
         if (!completed) return std::unexpected("Servo scan timed out");
-        char buf[96];
-        snprintf(buf, sizeof(buf), "{\"left\":%d,\"center\":%d,\"right\":%d}", d[0], d[1], d[2]);
-        return ReturnValue(std::string(buf));
+        // 保留原有三个数值字段。说明文字均为固定常量，不含 JSON 特殊字符。
+        std::string result = "{\"left\":" + std::to_string(d[0].mm) +
+            ",\"center\":" + std::to_string(d[1].mm) + ",\"right\":" + std::to_string(d[2].mm) +
+            ",\"left_status\":\"" + RangeMessage(d[0]) + "\",\"center_status\":\"" +
+            RangeMessage(d[1]) + "\",\"right_status\":\"" + RangeMessage(d[2]) + "\"}";
+        return ReturnValue(result);
     }
     // 循迹任务：20ms 轮询左右传感器，差速修正方向
     static void LineTask(void* arg) {
@@ -296,7 +315,7 @@ private:
             "持续前进10秒、一直往前走十秒均传 duration_ms=10000，5秒传5000。"
             "定时范围100-60000毫秒。持续前进、一直往前走、一直走，未指定时间时传60000，单次最多60秒，禁止自动续发。"
             "普通往前走省略时长，默认1000毫秒。speed 为百分比，默认80。"
-            "成功仅表示启动，不能据此声称已走完或推测障碍距离。若返回测距故障，请明确提醒用户无法避障。",
+            "成功仅表示启动，不能据此声称已走完或推测障碍距离。按返回信息提醒用户，未测准不等于设备故障。",
             props(DEFAULT_DRIVE_DURATION_MS, 0, CONTINUOUS_FORWARD_MS),
             [this](const PropertyList& p) -> ToolResult {
                 int s = p["speed"].value<int>();
@@ -324,8 +343,8 @@ private:
                 return Drive(s, -s, p["duration_ms"].value<int>());
             });
         mcp.AddTool("self.car.get_distance",
-            "沿头部方向测距，单位毫米。-1 表示量程内未发现目标，不能读作负一毫米。"
-            "工具报错表示测距不可用，不要猜测距离或声称前方有障碍。",
+            "沿头部方向测距。正数为毫米，文字按原意回答。超量程或弱回波不代表功能不可用。"
+            "不要猜测距离或保证前方安全。",
             PropertyList(),
             [this](const PropertyList&) -> ToolResult {
                 std::lock_guard lock(control_mutex_);
@@ -334,7 +353,9 @@ private:
                 }
                 auto reading = ReadDistance();
                 if (motor_.moving_forward() || line_following_) StopForRangeLocked(reading);
-                if (reading.error) return std::unexpected("Range unavailable; do not report a distance");
+                if (reading.error || reading.mm < 0) {
+                    return ReturnValue(std::string(RangeMessage(reading)));
+                }
                 ESP_LOGI("Car", "Distance mm=%d raw_status=%d", reading.mm, reading.raw_status);
                 return ReturnValue(reading.mm);
             });
@@ -358,7 +379,7 @@ private:
         auto scan_tool = std::make_unique<McpTool>("self.car.scan",
             "Stop the car, smoothly scan left, center and right, then return to center. "
             "speed_dps: degrees per second, default 60. Returns distances in mm as JSON when finished; "
-            "-1 means out of range or sensor unavailable.",
+            "-1 时按对应方向的 status 说明回答，不读负数，不把超量程或弱回波说成设备故障。",
             PropertyList({servo_speed()}),
             [this](const PropertyList& p) -> ToolResult {
                 return Scan(p["speed_dps"].value<int>());
