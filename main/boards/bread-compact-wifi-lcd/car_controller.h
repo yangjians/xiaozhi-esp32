@@ -90,13 +90,14 @@ private:
     // 两侧净空阈值 180mm：实车验证左右 175/217mm 被原 300mm 阈值误拦停车，
     // 肉眼有空间却不肯转；180mm 对本车车宽够用，再低容易蹭障碍。
     static constexpr int SIDE_CLEARANCE_MM = 180;
-    static constexpr int AUTO_TURN_MS = 400;
-    static constexpr int AUTO_TURN_SPEED = 65;
-    // 开环差速转向没有编码器，实际转角受地面摩擦和电池电压影响，
-    // 一次 400ms 往往转不够对准空方向。增量转向+回正复检自适应：
-    // 复检仍有障碍就同方向再转一次，同一障碍最多转 3 次（含首次），
-    // 防原地无限打转；3 次后仍有障碍停车收工。
-    static constexpr int MAX_TURN_ATTEMPTS = 3;
+    // 实车验证：履带车原地差速转向摩擦大，速度 65、400ms 转三次
+    // 车头几乎没偏，前方仍 116mm。改为一次大扭矩转向：速度 90、
+    // 转 1.5 秒，一次转够对准空方向，不再小步重试。
+    static constexpr int AUTO_TURN_MS = 1500;
+    static constexpr int AUTO_TURN_SPEED = 90;
+    // 简化逻辑：扫左右选有空间一侧，一次转 1.5 秒，回正复检，
+    // 前方通畅继续巡航前进，仍有障碍停车。不做增量重试。
+    static constexpr int MAX_TURN_ATTEMPTS = 1;
     int cruise_speed_ = 0;
     int left_mm_ = 0;
     bool turn_left_ = false;
@@ -120,7 +121,7 @@ private:
         if (notify_) notify_(reason);
     }
 
-    // 执行一次差速转向并进入 Turning 状态，首次转向与复检重试共用。
+    // 执行一次差速转向并进入 Turning 状态。
     // 调用方须持有 control_mutex_；停车/断网/手动接管经 StopLocked 把
     // cruise_ 置 Off 并递增 epoch，本函数不会在取消后被调用到。
     void StartTurnLocked(int64_t now) {
@@ -128,7 +129,7 @@ private:
         if (cruise_end_us_ - now <= AUTO_TURN_MS * 1000LL) {
             return EndCruiseLocked("巡航结束");
         }
-        // 没有编码器，短时差速转向，不假定实际转过的角度。
+        // 没有编码器，一次 1.5 秒大扭矩差速转向转够角度。
         int s = turn_left_ ? -AUTO_TURN_SPEED : AUTO_TURN_SPEED;
         if (!motor_.Move(s, -s, AUTO_TURN_MS)) {
             return EndCruiseLocked("转向失败，已停车");
@@ -200,14 +201,15 @@ private:
             // 无回波（mm<0）是超量程，按通畅处理，等效大距离参与比较和选向，
             // 与前方障碍判断（mm>0 才算障碍）保持一致；只有真实读数 <180mm
             // 才算空间不足。已知取舍：黑色吸光面、玻璃也可能无回波被误判通畅，
-            // 转向后回正复检、增量重试转向兜底。
+            // 转向后回正复检兜底，仍有障碍停车。
             constexpr int NO_ECHO_CLEAR_MM = 2000;
             const int left_clear_mm = left_mm_ < 0 ? NO_ECHO_CLEAR_MM : left_mm_;
             const int right_clear_mm = r.mm < 0 ? NO_ECHO_CLEAR_MM : r.mm;
             if (left_clear_mm < SIDE_CLEARANCE_MM && right_clear_mm < SIDE_CLEARANCE_MM) {
                 return EndCruiseLocked("两侧通行空间不足，已停车");
             }
-            // 两侧都无回波时 left==right，>= 使默认选左侧转，避免原地纠结。
+            // 选净空大的一侧转，不写死只左转：左侧有空间左转，
+            // 右侧更空时右转。两侧都无回波时 left==right，>= 默认左转。
             turn_left_ = left_clear_mm >= right_clear_mm;
             turn_attempts_ = 0;  // 新一次避障，转向次数重新计
             AimLocked(Cruise::Center, 90);
@@ -216,15 +218,13 @@ private:
         if (r.mm > 0 && r.mm < OBSTACLE_STOP_DISTANCE_MM) {
             motor_.Stop();
             if (cruise_ == Cruise::Recheck) {
-                // 转向角度不足仍对着障碍：同方向再转一次再复检，
-                // 头部已在正前方，直接转向，不用重新扫描选向。
+                // 一次 1.5 秒转向后回正复检仍有障碍：停车收工，
+                // 不再重试，避免原地打转蹭障碍。
                 if (turn_attempts_ < MAX_TURN_ATTEMPTS) {
-                    ESP_LOGI("Car", "Cruise recheck obstacle=%d mm, retry turn %d/%d",
-                             r.mm, turn_attempts_ + 1, MAX_TURN_ATTEMPTS);
                     StartTurnLocked(esp_timer_get_time());
                     return;
                 }
-                return EndCruiseLocked("转向重试3次后仍有障碍，已停车");
+                return EndCruiseLocked("转向后仍有障碍，已停车");
             }
             ESP_LOGI("Car", "Cruise obstacle=%d mm, scanning", r.mm);
             AimLocked(Cruise::Left, 0);  // 正左
