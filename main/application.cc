@@ -131,6 +131,7 @@ void Application::Initialize() {
 
         switch (event) {
             case NetworkEvent::Scanning:
+                Board::GetInstance().SetRemoteControlAvailable(false);
                 display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
@@ -155,6 +156,7 @@ void Application::Initialize() {
                 break;
             }
             case NetworkEvent::Disconnected:
+                Board::GetInstance().SetRemoteControlAvailable(false);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::WifiConfigModeEnter:
@@ -583,9 +585,17 @@ void Application::InitializeProtocol() {
         protocol_ = std::make_unique<MqttProtocol>();
     }
 
-    protocol_->OnConnected([this]() { DismissAlert(); });
+    protocol_->OnConnected([this, &board]() {
+        board.SetRemoteControlAvailable(true);
+        DismissAlert();
+    });
 
-    protocol_->OnNetworkError([this](const std::string& message) {
+    protocol_->OnDisconnected([&board]() {
+        board.SetRemoteControlAvailable(false);
+    });
+
+    protocol_->OnNetworkError([this, &board](const std::string& message) {
+        board.SetRemoteControlAvailable(false);
         last_error_message_ = message;
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
@@ -597,6 +607,7 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        board.SetRemoteControlAvailable(true);
         board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
@@ -1308,6 +1319,7 @@ ListeningMode Application::GetDefaultListeningMode() const {
 }
 
 void Application::Reboot() {
+    Board::GetInstance().SetRemoteControlAvailable(false);
     ESP_LOGI(TAG, "Rebooting...");
     if (GetDeviceState() == kDeviceStateNotifying) {
         StopNotification();
@@ -1325,6 +1337,7 @@ void Application::Reboot() {
 
 bool Application::UpgradeFirmware(const std::string& url, const std::string& version) {
     auto& board = Board::GetInstance();
+    board.SetRemoteControlAvailable(false);
     auto display = board.GetDisplay();
 
     std::string upgrade_url = url;
@@ -1487,6 +1500,7 @@ void Application::ResetProtocol() {
             protocol_->CloseAudioChannel();
         }
         // Reset protocol
+        Board::GetInstance().SetRemoteControlAvailable(false);
         protocol_.reset();
     });
 }

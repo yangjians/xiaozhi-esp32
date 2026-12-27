@@ -134,6 +134,7 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            if (GetCarController().StopIfMoving()) return;
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
@@ -143,10 +144,15 @@ private:
         });
     }
 
+    static MotorController& GetCarController() {
+        static MotorController motor;  // DRV8833 car motors (MCP voice control)
+        return motor;
+    }
+
     // 物联网初始化，添加对 AI 可见设备
     void InitializeTools() {
         static LampController lamp(LAMP_GPIO);
-        static MotorController motor;  // DRV8833 car motors (MCP voice control)
+        GetCarController();
     }
 
 public:
@@ -154,12 +160,16 @@ public:
         boot_button_(BOOT_BUTTON_GPIO) {
         InitializeSpi();
         InitializeLcdDisplay();
-        InitializeButtons();
         InitializeTools();
+        InitializeButtons();
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             GetBacklight()->RestoreBrightness();
         }
         
+    }
+
+    void SetRemoteControlAvailable(bool available) override {
+        GetCarController().SetRemoteControlAvailable(available);
     }
 
     virtual Led* GetLed() override {

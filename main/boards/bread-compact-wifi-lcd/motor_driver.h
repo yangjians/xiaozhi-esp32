@@ -3,6 +3,7 @@
 //       EEP 用模块 J2 跳线使能（不占 GPIO），VCC=5V，GND 共地
 #pragma once
 #include <cstdlib>
+#include <mutex>
 #include <driver/gpio.h>
 #include <driver/ledc.h>
 #include <esp_log.h>
@@ -36,7 +37,7 @@ public:
             ch.hpoint = 0;
             ESP_ERROR_CHECK(ledc_channel_config(&ch));
         }
-        // 自动停车定时器：到时自动停，防止失联后小车一直跑
+        // 定时行驶到时停车；持续行驶由控制器执行安全停车。
         esp_timer_create_args_t args = {};
         args.callback = &MotorDriver::OnStopTimer;
         args.arg = this;
@@ -44,32 +45,66 @@ public:
         ESP_ERROR_CHECK(esp_timer_create(&args, &stop_timer_));
         ESP_LOGI("Motor", "DRV8833 ready");
     }
-    // 左右电机速度：-100 全速后退 ~ 100 全速前进
+    // 左右电机速度：-100 全速后退 ~ 100 全速前进（循迹模式使用）。
     void SetMotors(int left, int right) {
-        SetOne(LEDC_CHANNEL_4, LEDC_CHANNEL_5, left);
-        SetOne(LEDC_CHANNEL_6, LEDC_CHANNEL_7, right);
+        std::lock_guard lock(mutex_);
+        SetMotorsLocked(left, right);
     }
     void Stop() {
-        moving_forward_ = false;
-        esp_timer_stop(stop_timer_);
-        SetMotors(0, 0);
+        std::lock_guard lock(mutex_);
+        StopLocked();
     }
-    // 差速行驶，duration_ms 毫秒后自动停车
-    void Move(int left, int right, int duration_ms) {
-        moving_forward_ = (left > 0 && right > 0);
-        SetMotors(left, right);
-        esp_timer_stop(stop_timer_);
+    // duration_ms=0 表示持续行驶；正数表示到时自动停车。
+    bool Move(int left, int right, int duration_ms) {
+        std::lock_guard lock(mutex_);
+        StopLocked();
         if (duration_ms > 0) {
-            ESP_ERROR_CHECK(esp_timer_start_once(stop_timer_,
-                                                 (uint64_t)duration_ms * 1000));
+            const int64_t duration_us = static_cast<int64_t>(duration_ms) * 1000;
+            stop_deadline_us_ = esp_timer_get_time() + duration_us;
+            if (esp_timer_start_once(stop_timer_, duration_us) != ESP_OK) {
+                stop_deadline_us_ = 0;
+                ESP_LOGW("Motor", "Failed to start stop timer");
+                return false;
+            }
         }
+        SetMotorsLocked(left, right);
+        return true;
     }
-    bool moving_forward() const { return moving_forward_; }
+    bool moving_forward() const {
+        std::lock_guard lock(mutex_);
+        return moving_forward_;
+    }
+    bool moving() const {
+        std::lock_guard lock(mutex_);
+        return moving_;
+    }
 private:
     esp_timer_handle_t stop_timer_ = nullptr;
-    volatile bool moving_forward_ = false;
+    mutable std::mutex mutex_;
+    int64_t stop_deadline_us_ = 0;
+    bool moving_forward_ = false;
+    bool moving_ = false;
+
+    void SetMotorsLocked(int left, int right) {
+        SetOne(LEDC_CHANNEL_4, LEDC_CHANNEL_5, left);
+        SetOne(LEDC_CHANNEL_6, LEDC_CHANNEL_7, right);
+        moving_forward_ = left > 0 && right > 0;
+        moving_ = left != 0 || right != 0;
+    }
+    void StopLocked() {
+        stop_deadline_us_ = 0;
+        esp_timer_stop(stop_timer_);
+        SetMotorsLocked(0, 0);
+    }
     static void OnStopTimer(void* arg) {
-        static_cast<MotorDriver*>(arg)->SetMotors(0, 0);
+        auto* self = static_cast<MotorDriver*>(arg);
+        std::lock_guard lock(self->mutex_);
+        // 已取消的旧定时器回调可能仍在排队，不能停止新的行驶指令。
+        if (self->stop_deadline_us_ != 0 &&
+            esp_timer_get_time() >= self->stop_deadline_us_) {
+            self->stop_deadline_us_ = 0;
+            self->SetMotorsLocked(0, 0);
+        }
     }
     void SetOne(ledc_channel_t in1, ledc_channel_t in2, int speed) {
         if (speed > 100) speed = 100;

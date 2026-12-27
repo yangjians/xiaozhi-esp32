@@ -2,6 +2,7 @@
 // 接线：SDA=GPIO17，SCL=GPIO2，VIN=3.3V，I2C 地址 0x29
 #pragma once
 #include <esp_log.h>
+#include <esp_timer.h>
 #include "i2c_bus.h"
 
 class TofSensor {
@@ -34,16 +35,34 @@ public:
     int ReadMm() {
         if (!ok_) return -1;
         uint8_t status = 0;
-        if (!ReadReg(0x13, &status, 1) || (status & 0x07) == 0) return last_mm_;
+        if (!ReadReg(0x13, &status, 1)) {
+            last_sample_us_ = -1;
+            return -1;
+        }
+        if ((status & 0x07) == 0) return HasFreshReading() ? last_mm_ : -1;
         uint8_t buf[12];
-        if (!ReadReg(0x14, buf, 12)) return -1;
-        WriteReg(0x0B, 0x01);  // 清除中断
+        if (!ReadReg(0x14, buf, 12) || !WriteReg(0x0B, 0x01)) {
+            last_sample_us_ = -1;
+            return -1;
+        }
         int mm = (buf[10] << 8) | buf[11];
-        if (mm >= 8190) return -1;  // 8190 是超量程标志
-        last_mm_ = mm;
-        return mm;
+        if (mm == 0) {
+            last_sample_us_ = -1;
+            return -1;
+        }
+        // 超量程也是一次正常的测距通信；更新缓存以免沿用旧的近距离值。
+        last_sample_us_ = esp_timer_get_time();
+        last_mm_ = mm >= 8190 ? -1 : mm;
+        return last_mm_;
+    }
+    // 区分正常超量程与传感器断开/长时间没有新数据。
+    bool HasFreshReading() const {
+        return ok_ && last_sample_us_ >= 0 &&
+            esp_timer_get_time() - last_sample_us_ <= MAX_SAMPLE_AGE_US;
     }
 private:
+    static constexpr int64_t MAX_SAMPLE_AGE_US = 500000;
+    int64_t last_sample_us_ = -1;
     i2c_master_dev_handle_t dev_ = nullptr;
     uint8_t stop_variable_ = 0;
     int last_mm_ = -1;
