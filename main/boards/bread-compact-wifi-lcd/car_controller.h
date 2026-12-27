@@ -32,7 +32,7 @@ public:
         ESP_ERROR_CHECK(xTaskCreate(&CarController::ObstacleTask, "obstacle", 3072,
                                     this, 5, nullptr) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
         RegisterTools();
-        if (!tof_ready) ESP_LOGW("Car", "ToF init failed; forward drive unavailable");
+        if (!tof_ready) ESP_LOGW("Car", "ToF init failed; driving allowed WITHOUT obstacle detection");
     }
     // 网络断开时立即停车，重连后只接受新的行驶指令，不恢复旧指令。
     void SetRemoteControlAvailable(bool available) {
@@ -68,6 +68,7 @@ private:
     bool remote_control_available_ = false;
     bool checking_range_ = false;
     bool recovering_ = false;
+    bool range_fault_ = false;
     uint32_t motion_epoch_ = 0;
 
     // 当前底盘未安装 TCRT5000，不配置 GPIO8/9，也不向模型提供循迹工具。
@@ -77,6 +78,7 @@ private:
     static constexpr int DEFAULT_TURN_DURATION_MS = 500;
     static constexpr int MIN_DRIVE_DURATION_MS = 100;
     static constexpr int MAX_DRIVE_DURATION_MS = 10000;
+    static constexpr int CONTINUOUS_FORWARD_MS = 60000;
     static constexpr int OBSTACLE_STOP_DISTANCE_MM = 150;
 
     void StopLocked() {
@@ -89,7 +91,6 @@ private:
     // 先停车，释放控制锁再等待激光新帧。BOOT、断网或其他指令可取消此次启动。
     std::expected<void, std::string> CheckForward(std::unique_lock<std::mutex>& lock) {
         StopLocked();
-        if (recovering_) return std::unexpected("Range sensor recovering; car stopped");
         if (!servo_.AtTarget() || servo_.angle() != 90) {
             servo_.MoveTo(90);
             return std::unexpected("Head is returning to center; retry when it is stable");
@@ -106,8 +107,6 @@ private:
         if (epoch != motion_epoch_) return std::unexpected("Drive cancelled during range check");
         checking_range_ = false;
         if (StopForRangeLocked(reading)) {
-            if (reading.error) return std::unexpected(std::string("Range fault: ") + reading.error +
-                                                      "; car stopped, do not report a distance");
             return std::unexpected("Obstacle detected at " + std::to_string(reading.mm) + " mm");
         }
         ESP_LOGI("Car", "Preflight %s mm=%d raw_status=%d", reading.State(), reading.mm, reading.raw_status);
@@ -119,13 +118,13 @@ private:
         std::unique_lock lock(control_mutex_);
         if (scan_in_progress_) return std::unexpected("Car is scanning; wait until the scan completes");
         if (!remote_control_available_) return std::unexpected("Remote control connection is unavailable");
-        if (duration_ms != 0 &&
-            (duration_ms < MIN_DRIVE_DURATION_MS || duration_ms > MAX_DRIVE_DURATION_MS)) {
-            return std::unexpected("Duration must be 0 (continuous forward) or 100-10000 ms");
-        }
-        const bool continuous = duration_ms == 0;
         const bool forward = left > 0 && right > 0;
-        if (continuous && !forward) return std::unexpected("Only forward supports continuous driving");
+        // 兼容旧工具请求中的 0，所有手动行驶都必须设置硬件侧停车定时器。
+        if (forward && duration_ms == 0) duration_ms = CONTINUOUS_FORWARD_MS;
+        const int limit = forward ? CONTINUOUS_FORWARD_MS : MAX_DRIVE_DURATION_MS;
+        if (duration_ms < MIN_DRIVE_DURATION_MS || duration_ms > limit) {
+            return std::unexpected("Duration outside supported range");
+        }
         if (forward) {
             ESP_LOGI("Car", "Forward requested duration_ms=%d speed=%d", duration_ms, left);
             auto check = CheckForward(lock);
@@ -135,7 +134,10 @@ private:
         }
         if (!motor_.Move(left, right, duration_ms)) return std::unexpected("Unable to start motor timer");
         ESP_LOGI("Car", "Drive left=%d right=%d duration_ms=%d (%s)", left, right,
-                 duration_ms, continuous ? "continuous" : "timed");
+                 duration_ms, duration_ms == CONTINUOUS_FORWARD_MS ? "continuous" : "timed");
+        if (forward && range_fault_) {
+            return ReturnValue(std::string("已启动，激光测距故障，当前无法避障，请随时准备停车。"));
+        }
         return ReturnValue(true);
     }
 
@@ -146,10 +148,16 @@ private:
 
     bool StopForRangeLocked(const TofSensor::Reading& reading) {
         if (reading.error) {
-            StopLocked();
-            ESP_LOGW("Car", "Range fault: %s raw_status=%d raw_mm=%d, stopped",
-                     reading.error, reading.raw_status, reading.raw_mm);
-            return true;
+            if (!range_fault_) {
+                ESP_LOGW("Car", "Range fault: %s raw_status=%d raw_mm=%d; driving without obstacle detection",
+                         reading.error, reading.raw_status, reading.raw_mm);
+            }
+            range_fault_ = true;
+            return false;
+        }
+        if (range_fault_) {
+            range_fault_ = false;
+            ESP_LOGI("Car", "Range monitoring restored");
         }
         if (reading.mm > 0 && reading.mm < OBSTACLE_STOP_DISTANCE_MM) {
             StopLocked();
@@ -235,8 +243,13 @@ private:
             {
                 std::lock_guard lock(self->control_mutex_);
                 if (epoch != self->motion_epoch_ || self->scan_in_progress_ || self->checking_range_) continue;
-                if (self->motor_.moving_forward() || self->line_following_) {
-                    self->StopForRangeLocked(reading);
+                if (self->motor_.moving_forward() || self->line_following_ || self->range_fault_) {
+                    if (self->motor_.moving_forward() || self->line_following_) {
+                        self->StopForRangeLocked(reading);
+                    } else if (!reading.error) {
+                        self->range_fault_ = false;
+                        ESP_LOGI("Car", "Range monitoring restored");
+                    }
                 }
                 // 光学信号异常只重测；连续通信失败、未初始化或停更才重新初始化。
                 if (reading.error && reading.raw_status < 0) {
@@ -244,8 +257,7 @@ private:
                 } else {
                     faults = 0;
                 }
-                if (faults >= 5 && now >= next_recovery_us && !self->motor_.moving() &&
-                    !self->line_following_) {
+                if (faults >= 5 && now >= next_recovery_us) {
                     self->recovering_ = true;
                     recover = true;
                     next_recovery_us = now + 5000000;
@@ -272,19 +284,20 @@ private:
     // 注册全部 MCP 语音工具（小智大模型通过这些工具控制小车）
     void RegisterTools() {
         auto& mcp = McpServer::GetInstance();
-        auto props = [](int default_duration_ms, int min_duration_ms = MIN_DRIVE_DURATION_MS) {
+        auto props = [](int default_duration_ms, int min_duration_ms = MIN_DRIVE_DURATION_MS,
+                        int max_duration_ms = MAX_DRIVE_DURATION_MS) {
             return PropertyList({
                 Property("speed", kPropertyTypeInteger, DEFAULT_DRIVE_SPEED, 10, 100),
-                Property("duration_ms", kPropertyTypeInteger, default_duration_ms, min_duration_ms, MAX_DRIVE_DURATION_MS),
+                Property("duration_ms", kPropertyTypeInteger, default_duration_ms, min_duration_ms, max_duration_ms),
             });
         };
         mcp.AddTool("self.car.forward",
             "前进。明确时长优先，即使有“一直/持续”也按秒数乘1000传 duration_ms。"
             "持续前进10秒、一直往前走十秒均传 duration_ms=10000，5秒传5000。"
-            "定时范围100-10000毫秒，超出请询问。仅明确要求持续且没有时长（一直走、走到我叫停）才传0。"
+            "定时范围100-60000毫秒。持续前进、一直往前走、一直走，未指定时间时传60000，单次最多60秒，禁止自动续发。"
             "普通往前走省略时长，默认1000毫秒。speed 为百分比，默认80。"
-            "成功仅表示启动，不能据此声称已走完或推测障碍距离。",
-            props(DEFAULT_DRIVE_DURATION_MS, 0),
+            "成功仅表示启动，不能据此声称已走完或推测障碍距离。若返回测距故障，请明确提醒用户无法避障。",
+            props(DEFAULT_DRIVE_DURATION_MS, 0, CONTINUOUS_FORWARD_MS),
             [this](const PropertyList& p) -> ToolResult {
                 int s = p["speed"].value<int>();
                 return Drive(s, s, p["duration_ms"].value<int>());
