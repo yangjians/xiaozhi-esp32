@@ -171,11 +171,18 @@ private:
         }
         if (cruise_ == Cruise::Right) {
             ESP_LOGI("Car", "Cruise left_mm=%d right_mm=%d", left_mm_, r.mm);
-            // 无回波不等于无限远，只向具备可靠净空读数的一侧转。
-            if (left_mm_ < SIDE_CLEARANCE_MM && r.mm < SIDE_CLEARANCE_MM) {
-                return EndCruiseLocked("两侧通行空间不足或未知，已停车");
+            // 无回波（mm<0）是超量程，按通畅处理，等效大距离参与比较和选向，
+            // 与前方障碍判断（mm>0 才算障碍）保持一致；只有真实读数 <300mm
+            // 才算空间不足。已知取舍：黑色吸光面、玻璃也可能无回波被误判通畅，
+            // 转向后回正复检前方仍有障碍会停车兜底。
+            constexpr int NO_ECHO_CLEAR_MM = 2000;
+            const int left_clear_mm = left_mm_ < 0 ? NO_ECHO_CLEAR_MM : left_mm_;
+            const int right_clear_mm = r.mm < 0 ? NO_ECHO_CLEAR_MM : r.mm;
+            if (left_clear_mm < SIDE_CLEARANCE_MM && right_clear_mm < SIDE_CLEARANCE_MM) {
+                return EndCruiseLocked("两侧通行空间不足，已停车");
             }
-            turn_left_ = left_mm_ >= r.mm;
+            // 两侧都无回波时 left==right，>= 使默认选左侧转，避免原地纠结。
+            turn_left_ = left_clear_mm >= right_clear_mm;
             AimLocked(Cruise::Center, 90);
             return;
         }
