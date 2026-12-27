@@ -84,6 +84,8 @@ private:
     static constexpr int OBSTACLE_STOP_DISTANCE_MM = 150;
 
     // 避障任务驱动巡航状态机。所有状态更新均持有 control_mutex_。
+    // 注意：舵机安装方向与车身左右相反（实车验证），舵机 0 度是车右、
+    // 180 度是车左。下面的 Left/Right 状态指车身左右，角度已按此对应。
     enum class Cruise { Off, Front, Driving, Left, Right, Center, Turning, Recheck };
     Cruise cruise_ = Cruise::Off;
     static constexpr int CRUISE_SERVO_DPS = 120;
@@ -92,10 +94,10 @@ private:
     static constexpr int SIDE_CLEARANCE_MM = 180;
     // 实车验证：履带车原地差速转向摩擦大，速度 65、400ms 转三次
     // 车头几乎没偏，前方仍 116mm。改为一次大扭矩转向：速度 90、
-    // 转 1.5 秒，一次转够对准空方向，不再小步重试。
-    static constexpr int AUTO_TURN_MS = 1500;
+    // 转 0.8 秒（实车反馈 1.5 秒转过头，调整为 0.8 秒），不再小步重试。
+    static constexpr int AUTO_TURN_MS = 800;
     static constexpr int AUTO_TURN_SPEED = 90;
-    // 简化逻辑：扫左右选有空间一侧，一次转 1.5 秒，回正复检，
+    // 简化逻辑：扫左右选有空间一侧，一次转 0.8 秒，回正复检，
     // 前方通畅继续巡航前进，仍有障碍停车。不做增量重试。
     static constexpr int MAX_TURN_ATTEMPTS = 1;
     int cruise_speed_ = 0;
@@ -193,7 +195,7 @@ private:
         if (r.error) return EndCruiseLocked("巡航测距异常，已停车");
         if (cruise_ == Cruise::Left) {
             left_mm_ = r.mm;
-            AimLocked(Cruise::Right, 180);  // 正右
+            AimLocked(Cruise::Right, 0);  // 车右（舵机 0 度）
             return;
         }
         if (cruise_ == Cruise::Right) {
@@ -218,7 +220,7 @@ private:
         if (r.mm > 0 && r.mm < OBSTACLE_STOP_DISTANCE_MM) {
             motor_.Stop();
             if (cruise_ == Cruise::Recheck) {
-                // 一次 1.5 秒转向后回正复检仍有障碍：停车收工，
+                // 一次 0.8 秒转向后回正复检仍有障碍：停车收工，
                 // 不再重试，避免原地打转蹭障碍。
                 if (turn_attempts_ < MAX_TURN_ATTEMPTS) {
                     StartTurnLocked(esp_timer_get_time());
@@ -227,7 +229,7 @@ private:
                 return EndCruiseLocked("转向后仍有障碍，已停车");
             }
             ESP_LOGI("Car", "Cruise obstacle=%d mm, scanning", r.mm);
-            AimLocked(Cruise::Left, 0);  // 正左
+            AimLocked(Cruise::Left, 180);  // 车左（舵机 180 度）
             return;
         }
         if (!driving) {
@@ -356,7 +358,9 @@ private:
             StopLocked();
         }
         TofSensor::Reading d[3] = {};
-        const int angles[3] = {0, 90, 180};  // 手动扫描同样看正左/正前/正右，与巡航一致
+        // 手动扫描看车左/正前/车右；舵机与车身左右相反，故角度为 180/90/0，
+        // 返回 JSON 的 left/right 才是车身左右，与巡航一致。
+        const int angles[3] = {180, 90, 0};
         bool completed = true;
         for (int i = 0; i < 3; i++) {
             servo_.MoveTo(angles[i], speed_dps);
@@ -559,7 +563,7 @@ private:
                             Servo::MIN_SPEED_DPS, Servo::MAX_SPEED_DPS);
         };
         mcp.AddTool("self.car.look",
-            "Turn the head smoothly. angle: 0=left, 90=forward, 180=right. "
+            "Turn the head smoothly. angle: 0=right, 90=forward, 180=left (servo mounted reversed). "
             "speed_dps: degrees per second, default 60; slow 30, fast 120. Returns when movement starts.",
             PropertyList({Property("angle", kPropertyTypeInteger, 0, 180), servo_speed()}),
             [this](const PropertyList& p) -> ToolResult {

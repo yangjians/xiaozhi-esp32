@@ -78,6 +78,7 @@ private:
     // CH0 留给屏幕背光，CH4~7 用于左右电机。
     static constexpr ledc_channel_t SERVO_CHANNEL = LEDC_CHANNEL_1;
     // 放宽到 0~180 度全行程，巡航/手动扫描可看正左、正右。
+    // 注意舵机安装方向与车身左右相反：0 度是车右，180 度是车左。
     // 注意：极端角度下屏幕和激光线缆余量需实车确认，避免拉紧或蹭底盘。
     static constexpr int MIN_ANGLE = 0;
     static constexpr int MAX_ANGLE = 180;
