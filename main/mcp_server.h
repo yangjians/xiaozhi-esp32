@@ -427,6 +427,8 @@ private:
     ToolCallback callback_;
     ContextToolCallback context_callback_ = nullptr;
     bool user_only_ = false;
+    bool run_in_background_ = false;
+    bool background_running_ = false;  // 仅在 Application 主任务访问
 
 public:
     McpTool(const std::string& name, const std::string& description, const PropertyList& properties,
@@ -441,6 +443,14 @@ public:
           context_callback_(callback) {}
 
     void set_user_only(bool user_only) { user_only_ = user_only; }
+    void set_run_in_background(bool enabled) { run_in_background_ = enabled; }
+    bool run_in_background() const { return run_in_background_; }
+    bool TryBeginBackgroundCall() {
+        if (background_running_) return false;
+        background_running_ = true;
+        return true;
+    }
+    void EndBackgroundCall() { background_running_ = false; }
     inline const std::string& name() const { return name_; }
     inline const std::string& description() const { return description_; }
     inline const PropertyList& properties() const { return properties_; }

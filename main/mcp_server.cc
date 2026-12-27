@@ -13,6 +13,9 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <new>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <string_view>
 
 #include "application.h"
@@ -446,18 +449,50 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
     Application::GetInstance().Schedule([this, context = std::move(context), tool = std::move(tool),
                                          arguments = std::move(arguments),
                                          response_sender = std::move(response_sender)]() {
-        auto result = tool->Call(arguments, context);
-        if (!result) {
-            if (context.modern) {
-                std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
-                error += JsonString(result.error().c_str());
-                error += "}]}";
-                ReplyResult(context, error, response_sender);
-            } else {
-                ReplyError(context, result.error(), response_sender);
+        using SerializedResult = std::expected<std::string, std::string>;
+        auto reply = [this, context, response_sender](SerializedResult result) {
+            if (!result) {
+                if (context.modern) {
+                    std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
+                    error += JsonString(result.error().c_str());
+                    error += "}]}";
+                    ReplyResult(context, error, response_sender);
+                } else {
+                    ReplyError(context, result.error(), response_sender);
+                }
+                return;
             }
+            ReplyResult(context, *result, response_sender);
+        };
+        if (!tool->run_in_background()) {
+            reply(tool->Call(arguments, context));
             return;
         }
-        ReplyResult(context, *result, response_sender);
+        // 仅显式标记为后台执行的工具使用独立任务，主任务继续处理语音和停车。
+        if (!tool->TryBeginBackgroundCall()) {
+            reply(std::unexpected("Tool is already running"));
+            return;
+        }
+        auto* job = new (std::nothrow) std::function<void()>(
+            [tool, arguments, context, reply]() {
+                auto result = tool->Call(arguments, context);
+                Application::GetInstance().Schedule([tool, reply, result = std::move(result)]() mutable {
+                    tool->EndBackgroundCall();
+                    reply(std::move(result));
+                });
+            });
+        if (job == nullptr ||
+            xTaskCreate([](void* arg) {
+                {
+                    std::unique_ptr<std::function<void()>> work(
+                        static_cast<std::function<void()>*>(arg));
+                    (*work)();
+                }
+                vTaskDelete(nullptr);
+            }, "mcp_background", 6144, job, 4, nullptr) != pdPASS) {
+            delete job;
+            tool->EndBackgroundCall();
+            reply(std::unexpected("Unable to start background tool"));
+        }
     });
 }
