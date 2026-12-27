@@ -86,7 +86,7 @@ private:
     // 避障任务驱动巡航状态机。所有状态更新均持有 control_mutex_。
     // 注意：舵机安装方向与车身左右相反（实车验证），舵机 0 度是车右、
     // 180 度是车左。下面的 Left/Right 状态指车身左右，角度已按此对应。
-    enum class Cruise { Off, Front, Driving, Left, Right, Center, Turning, Recheck };
+    enum class Cruise { Off, Driving, Left, Right, Center, Turning, Recheck };
     Cruise cruise_ = Cruise::Off;
     static constexpr int CRUISE_SERVO_DPS = 120;
     // 两侧净空阈值 180mm：实车验证左右 175/217mm 被原 300mm 阈值误拦停车，
@@ -94,10 +94,10 @@ private:
     static constexpr int SIDE_CLEARANCE_MM = 180;
     // 实车验证：履带车原地差速转向摩擦大，速度 65、400ms 转三次
     // 车头几乎没偏，前方仍 116mm。改为一次大扭矩转向：速度 90、
-    // 转 0.8 秒（实车反馈 1.5 秒转过头，调整为 0.8 秒），不再小步重试。
-    static constexpr int AUTO_TURN_MS = 800;
+    // 转 0.5 秒（实车反馈逐步调整：1.5 秒转过头，0.8 秒仍偏大，定为 0.5 秒），不再小步重试。
+    static constexpr int AUTO_TURN_MS = 500;
     static constexpr int AUTO_TURN_SPEED = 90;
-    // 简化逻辑：扫左右选有空间一侧，一次转 0.8 秒，回正复检，
+    // 简化逻辑：扫左右选有空间一侧，一次转 0.5 秒，回正复检，
     // 前方通畅继续巡航前进，仍有障碍停车。不做增量重试。
     static constexpr int MAX_TURN_ATTEMPTS = 1;
     int cruise_speed_ = 0;
@@ -131,7 +131,7 @@ private:
         if (cruise_end_us_ - now <= AUTO_TURN_MS * 1000LL) {
             return EndCruiseLocked("巡航结束");
         }
-        // 没有编码器，一次 1.5 秒大扭矩差速转向转够角度。
+        // 没有编码器，一次 0.5 秒大扭矩差速转向转够角度。
         int s = turn_left_ ? -AUTO_TURN_SPEED : AUTO_TURN_SPEED;
         if (!motor_.Move(s, -s, AUTO_TURN_MS)) {
             return EndCruiseLocked("转向失败，已停车");
@@ -154,8 +154,17 @@ private:
         turn_attempts_ = 0;
         cruise_speed_ = speed;
         cruise_end_us_ = esp_timer_get_time() + CONTINUOUS_FORWARD_MS * 1000LL;
-        AimLocked(Cruise::Front, 90);
+        // 用户要求：巡航启动直接走，不做启动前扫描/静止测距。
+        // 舵机回正的同时立即前进，行驶中持续测距，只在前方遇障
+        // （<150mm）时才停车扫描左右选向绕行。
+        servo_.MoveTo(90, CRUISE_SERVO_DPS);
+        cruise_ = Cruise::Driving;
+        if (!motor_.Move(cruise_speed_, cruise_speed_, CONTINUOUS_FORWARD_MS)) {
+            EndCruiseLocked("电机启动失败，已停车");
+            return std::unexpected("巡航启动失败：电机定时失败");
+        }
         ESP_LOGI("Car", "Cruise started speed=%d duration_ms=%d", speed, CONTINUOUS_FORWARD_MS);
+        ESP_LOGI("Car", "Cruise forward remaining_ms=%d", CONTINUOUS_FORWARD_MS);
         return ReturnValue(std::string("已开始自动巡航，最多60秒，遇障停车扫描后尝试绕行。"));
     }
 
@@ -210,8 +219,9 @@ private:
             if (left_clear_mm < SIDE_CLEARANCE_MM && right_clear_mm < SIDE_CLEARANCE_MM) {
                 return EndCruiseLocked("两侧通行空间不足，已停车");
             }
-            // 选净空大的一侧转，不写死只左转：左侧有空间左转，
-            // 右侧更空时右转。两侧都无回波时 left==right，>= 默认左转。
+            // 朝距离远的一侧转向（用户要求）：车左距离（舵机 180 度）
+            // >= 车右距离（舵机 0 度）时左转，否则右转；无回波按
+            // 2000mm 参与比较，即最远。两侧都无回波时相等，默认左转。
             turn_left_ = left_clear_mm >= right_clear_mm;
             turn_attempts_ = 0;  // 新一次避障，转向次数重新计
             AimLocked(Cruise::Center, 90);
@@ -220,7 +230,7 @@ private:
         if (r.mm > 0 && r.mm < OBSTACLE_STOP_DISTANCE_MM) {
             motor_.Stop();
             if (cruise_ == Cruise::Recheck) {
-                // 一次 0.8 秒转向后回正复检仍有障碍：停车收工，
+                // 一次 0.5 秒转向后回正复检仍有障碍：停车收工，
                 // 不再重试，避免原地打转蹭障碍。
                 if (turn_attempts_ < MAX_TURN_ATTEMPTS) {
                     StartTurnLocked(esp_timer_get_time());
