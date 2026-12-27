@@ -1,5 +1,5 @@
 // motor_driver.h —— DRV8833 双直流电机驱动
-// 接线：IN1=GPIO14 IN2=GPIO13（电机A/左），IN3=GPIO12 IN4=GPIO11（电机B/右）
+// 接线：IN1=GPIO14 IN2=GPIO13（电机A/右），IN3=GPIO12 IN4=GPIO11（电机B/左）
 //       EEP 用模块 J2 跳线使能（不占 GPIO），VCC=5V，GND 共地
 #pragma once
 #include <cstdlib>
@@ -86,8 +86,8 @@ private:
     bool moving_ = false;
 
     void SetMotorsLocked(int left, int right) {
-        SetOne(LEDC_CHANNEL_4, LEDC_CHANNEL_5, left);
-        SetOne(LEDC_CHANNEL_6, LEDC_CHANNEL_7, right);
+        SetOne(LEDC_CHANNEL_4, LEDC_CHANNEL_5, right);
+        SetOne(LEDC_CHANNEL_6, LEDC_CHANNEL_7, left);
         moving_forward_ = left > 0 && right > 0;
         moving_ = left != 0 || right != 0;
     }

@@ -20,7 +20,7 @@
 
 class CarController {
 public:
-    CarController() {
+    explicit CarController(void (*notify)(const char*) = nullptr) : notify_(notify) {
         motor_.Init();
         const bool tof_ready = tof_.Init();
         servo_.Init();
@@ -30,10 +30,10 @@ public:
             ESP_ERROR_CHECK(xTaskCreate(&CarController::LineTask, "line_follow", 3072,
                                         this, 5, nullptr) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
         }
-        ESP_ERROR_CHECK(xTaskCreate(&CarController::ObstacleTask, "obstacle", 3072,
+        ESP_ERROR_CHECK(xTaskCreate(&CarController::ObstacleTask, "obstacle", 5120,
                                     this, 5, nullptr) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
         RegisterTools();
-        if (!tof_ready) ESP_LOGW("Car", "ToF init failed; driving allowed WITHOUT obstacle detection");
+        if (!tof_ready) ESP_LOGW("Car", "ToF init failed; manual drive has no obstacle detection");
     }
     // 网络断开时立即停车，重连后只接受新的行驶指令，不恢复旧指令。
     void SetRemoteControlAvailable(bool available) {
@@ -50,7 +50,7 @@ public:
     // BOOT 键在行驶时作为本地停车键；静止时保留原有功能。
     bool StopIfMoving() {
         std::lock_guard lock(control_mutex_);
-        if (!motor_.moving() && !line_following_ && !checking_range_) return false;
+        if (!motor_.moving() && !line_following_ && !checking_range_ && cruise_ == Cruise::Off) return false;
         StopLocked();
         ESP_LOGI("Car", "Stopped by BOOT button");
         return true;
@@ -83,11 +83,127 @@ private:
     static constexpr int CONTINUOUS_FORWARD_MS = 60000;
     static constexpr int OBSTACLE_STOP_DISTANCE_MM = 150;
 
+    // 避障任务驱动巡航状态机。所有状态更新均持有 control_mutex_。
+    enum class Cruise { Off, Front, Driving, Left, Right, Center, Turning, Recheck };
+    Cruise cruise_ = Cruise::Off;
+    static constexpr int CRUISE_SERVO_DPS = 120;
+    static constexpr int SIDE_CLEARANCE_MM = 300;
+    static constexpr int AUTO_TURN_MS = 400;
+    static constexpr int AUTO_TURN_SPEED = 65;
+    int cruise_speed_ = 0;
+    int left_mm_ = 0;
+    bool turn_left_ = false;
+    int64_t cruise_end_us_ = 0;
+    int64_t head_timeout_us_ = 0;
+    int64_t settled_us_ = 0;
+    void (*notify_)(const char*) = nullptr;
+
+    void AimLocked(Cruise state, int angle) {
+        cruise_ = state;
+        settled_us_ = 0;
+        head_timeout_us_ = esp_timer_get_time() + 3000000;
+        servo_.MoveTo(angle, CRUISE_SERVO_DPS);
+    }
+
+    void EndCruiseLocked(const char* reason) {
+        StopLocked();
+        ESP_LOGI("Car", "Cruise stopped: %s", reason);
+        if (notify_) notify_(reason);
+    }
+
+    ToolResult StartCruise(int speed) {
+        std::lock_guard lock(control_mutex_);
+        if (!remote_control_available_ || scan_in_progress_ || recovering_) {
+            return std::unexpected("当前无法巡航，请检查连接、扫描或传感器恢复状态");
+        }
+        if (cruise_ != Cruise::Off && esp_timer_get_time() < cruise_end_us_) {
+            return std::unexpected("正在巡航，未延长计时");
+        }
+        StopLocked();
+        cruise_speed_ = speed;
+        cruise_end_us_ = esp_timer_get_time() + CONTINUOUS_FORWARD_MS * 1000LL;
+        AimLocked(Cruise::Front, 90);
+        ESP_LOGI("Car", "Cruise started speed=%d duration_ms=%d", speed, CONTINUOUS_FORWARD_MS);
+        return ReturnValue(std::string("已开始自动巡航，最多60秒，遇障停车扫描后尝试绕行。"));
+    }
+
+    void CruiseStep(std::unique_lock<std::mutex>& lock) {
+        const auto now = esp_timer_get_time();
+        if (now >= cruise_end_us_) return EndCruiseLocked("巡航结束");
+        if (cruise_ == Cruise::Turning) {
+            if (!motor_.moving()) AimLocked(Cruise::Recheck, 90);
+            return;
+        }
+        const bool driving = cruise_ == Cruise::Driving;
+        if (!driving) {
+            if (now >= head_timeout_us_) return EndCruiseLocked("转头超时，已停车");
+            if (!servo_.AtTarget()) return;
+            if (!settled_us_) settled_us_ = now + 250000;
+            if (now < settled_us_) return;
+        }
+        if (cruise_ == Cruise::Center) {
+            // 没有编码器，短时差速转向，不假定实际转过的角度。
+            if (cruise_end_us_ - now <= AUTO_TURN_MS * 1000LL) return EndCruiseLocked("巡航结束");
+            int s = turn_left_ ? -AUTO_TURN_SPEED : AUTO_TURN_SPEED;
+            if (!motor_.Move(s, -s, AUTO_TURN_MS)) return EndCruiseLocked("转向失败，已停车");
+            cruise_ = Cruise::Turning;
+            ESP_LOGI("Car", "Cruise turn=%s", turn_left_ ? "left" : "right");
+            return;
+        }
+
+        // 不持控制锁等待 I2C，停车或手动接管会使本次结果失效。
+        const auto epoch = motion_epoch_;
+        lock.unlock();
+        TofSensor::Reading r;
+        {
+            std::lock_guard sensor_lock(tof_mutex_);
+            r = driving ? tof_.Read() : tof_.ReadStationary();
+        }
+        lock.lock();
+        if (epoch != motion_epoch_ || cruise_ == Cruise::Off) return;
+        const int remaining_ms = static_cast<int>((cruise_end_us_ - esp_timer_get_time()) / 1000);
+        if (remaining_ms <= 0) return EndCruiseLocked("巡航结束");
+        if (r.error) return EndCruiseLocked("巡航测距异常，已停车");
+        if (cruise_ == Cruise::Left) {
+            left_mm_ = r.mm;
+            AimLocked(Cruise::Right, 150);
+            return;
+        }
+        if (cruise_ == Cruise::Right) {
+            ESP_LOGI("Car", "Cruise left_mm=%d right_mm=%d", left_mm_, r.mm);
+            // 无回波不等于无限远，只向具备可靠净空读数的一侧转。
+            if (left_mm_ < SIDE_CLEARANCE_MM && r.mm < SIDE_CLEARANCE_MM) {
+                return EndCruiseLocked("两侧通行空间不足或未知，已停车");
+            }
+            turn_left_ = left_mm_ >= r.mm;
+            AimLocked(Cruise::Center, 90);
+            return;
+        }
+        if (r.mm > 0 && r.mm < OBSTACLE_STOP_DISTANCE_MM) {
+            motor_.Stop();
+            if (cruise_ == Cruise::Recheck) return EndCruiseLocked("转向后仍有障碍，已停车");
+            ESP_LOGI("Car", "Cruise obstacle=%d mm, scanning", r.mm);
+            AimLocked(Cruise::Left, 30);
+            return;
+        }
+        if (!driving) {
+            if (!motor_.Move(cruise_speed_, cruise_speed_, remaining_ms)) {
+                return EndCruiseLocked("电机定时失败，已停车");
+            }
+            cruise_ = Cruise::Driving;
+            ESP_LOGI("Car", "Cruise forward remaining_ms=%d", remaining_ms);
+        }
+    }
+
     void StopLocked() {
         ++motion_epoch_;
         checking_range_ = false;
         line_following_ = false;
         motor_.Stop();
+        if (cruise_ != Cruise::Off) {
+            cruise_ = Cruise::Off;
+            servo_.MoveTo(90, CRUISE_SERVO_DPS);
+        }
     }
 
     // 先停车，释放控制锁再等待激光新帧。BOOT、断网或其他指令可取消此次启动。
@@ -121,8 +237,7 @@ private:
         if (scan_in_progress_) return std::unexpected("Car is scanning; wait until the scan completes");
         if (!remote_control_available_) return std::unexpected("Remote control connection is unavailable");
         const bool forward = left > 0 && right > 0;
-        // 兼容旧工具请求中的 0，所有手动行驶都必须设置硬件侧停车定时器。
-        if (forward && duration_ms == 0) duration_ms = CONTINUOUS_FORWARD_MS;
+
         const int limit = forward ? CONTINUOUS_FORWARD_MS : MAX_DRIVE_DURATION_MS;
         if (duration_ms < MIN_DRIVE_DURATION_MS || duration_ms > limit) {
             return std::unexpected("Duration outside supported range");
@@ -136,7 +251,7 @@ private:
         }
         if (!motor_.Move(left, right, duration_ms)) return std::unexpected("Unable to start motor timer");
         ESP_LOGI("Car", "Drive left=%d right=%d duration_ms=%d (%s)", left, right,
-                 duration_ms, duration_ms == CONTINUOUS_FORWARD_MS ? "continuous" : "timed");
+                 duration_ms, "timed");
         if ((left < 0) != (right < 0)) {
             return ReturnValue(std::string("已开始原地转向，计划时长") + std::to_string(duration_ms) +
                 "毫秒。原方向测距已失效。转完后请重新调用测距工具，不能沿用上次障碍信息。");
@@ -255,8 +370,12 @@ private:
             vTaskDelay(pdMS_TO_TICKS(50));
             uint32_t epoch;
             {
-                std::lock_guard lock(self->control_mutex_);
+                std::unique_lock lock(self->control_mutex_);
                 if (self->scan_in_progress_ || self->checking_range_) continue;
+                if (self->cruise_ != Cruise::Off) {
+                    self->CruiseStep(lock);
+                    continue;
+                }
                 epoch = self->motion_epoch_;
             }
             auto reading = self->ReadDistance();
@@ -316,13 +435,23 @@ private:
         mcp.AddTool("self.car.forward",
             "用户要求前进时调用本工具，设备会重新测距，不根据历史障碍信息拒绝前进。明确时长优先，即使有“一直/持续”也按秒数乘1000传 duration_ms。"
             "持续前进10秒、一直往前走十秒均传 duration_ms=10000，5秒传5000。"
-            "定时范围100-60000毫秒。持续前进、一直往前走、一直走，未指定时间时传60000，单次最多60秒，禁止自动续发。"
+            "定时前进100-60000毫秒，遇障停车。持续前进、一直走未指定时间时调用 self.car.cruise。"
             "普通往前走省略时长，默认1000毫秒。speed 为百分比，默认80。"
             "成功仅表示启动，不能据此声称已走完或推测障碍距离。按返回信息提醒用户，未测准不等于设备故障。",
             props(DEFAULT_DRIVE_DURATION_MS, 0, CONTINUOUS_FORWARD_MS),
             [this](const PropertyList& p) -> ToolResult {
                 int s = p["speed"].value<int>();
-                return Drive(s, s, p["duration_ms"].value<int>());
+                const int duration = p["duration_ms"].value<int>();
+                if (duration == 0) return StartCruise(s);
+                return Drive(s, s, duration);
+            });
+        mcp.AddTool("self.car.cruise",
+            "持续前进、一直往前走、开启自动巡航、自动避障行驶。未指定时长时调用一次，"
+            "最多60秒，自动扫描绕行，禁止自动续发。指定时长用 self.car.forward。"
+            "停止用 self.car.stop。speed 是速度百分比，默认80。",
+            PropertyList({Property("speed", kPropertyTypeInteger, DEFAULT_DRIVE_SPEED, 10, 100)}),
+            [this](const PropertyList& p) -> ToolResult {
+                return StartCruise(p["speed"].value<int>());
             });
         mcp.AddTool("self.car.backward",
             "Drive the car backward, including simple requests like 往后走. Defaults to 80% speed for 1000 ms if omitted. Use explicitly requested speed and duration when given.",
@@ -351,7 +480,7 @@ private:
             PropertyList(),
             [this](const PropertyList&) -> ToolResult {
                 std::unique_lock lock(control_mutex_);
-                if (scan_in_progress_ || recovering_ || checking_range_ || !servo_.AtTarget()) {
+                if (cruise_ != Cruise::Off || scan_in_progress_ || recovering_ || checking_range_ || !servo_.AtTarget()) {
                     return std::unexpected("测距尚未就绪，请稍后重新测量，不要沿用旧距离。");
                 }
                 TofSensor::Reading reading;
@@ -392,6 +521,7 @@ private:
             [this](const PropertyList& p) -> ToolResult {
                 std::lock_guard lock(control_mutex_);
                 if (scan_in_progress_) return std::unexpected("Car is scanning; wait until the scan completes");
+                if (cruise_ != Cruise::Off) StopLocked();
                 if ((checking_range_ || motor_.moving_forward() || line_following_) && p["angle"].value<int>() != 90) {
                     StopLocked();  // 头部转向前停车，避免失去正前方避障。
                 }
@@ -440,7 +570,7 @@ private:
             });
         mcp.AddTool("self.car.stop",
             "Stop the car immediately, including continuous driving. "
-            "Use for 停下, 停车, 停止, 不要走了, or stop.",
+            "Use for 停下, 停车, 停止, 关闭巡航, 不要走了, or stop, even while scanning for a detour.",
             PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
                 std::lock_guard lock(control_mutex_);

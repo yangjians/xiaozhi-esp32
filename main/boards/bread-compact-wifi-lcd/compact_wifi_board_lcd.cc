@@ -145,7 +145,14 @@ private:
     }
 
     static MotorController& GetCarController() {
-        static MotorController motor;  // DRV8833 car motors (MCP voice control)
+        static MotorController motor([](const char* message) {
+            // 巡航提示来自静态字符串，切换至应用主任务更新屏幕。
+            Application::GetInstance().Schedule([message]() {
+                if (auto* display = Board::GetInstance().GetDisplay()) {
+                    display->ShowNotification(message, 4000);
+                }
+            });
+        });
         return motor;
     }
 
