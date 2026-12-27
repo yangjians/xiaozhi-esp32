@@ -6,13 +6,16 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_log.h>
+#include <cstring>
 #include <esp_timer.h>
 #include "i2c_bus.h"
 
 class TofSensor {
 public:
     bool Init() {
-        dev_ = I2cBus::AddDevice(0x29);
+        ok_ = false;
+        last_sample_us_ = -1;
+        if (!dev_) dev_ = I2cBus::AddDevice(0x29);
         if (!dev_) return false;
         uint8_t id = 0;
         if (!ReadReg(0xC0, &id, 1) || id != 0xEE) {
@@ -40,7 +43,23 @@ public:
         int raw_status = -1;
         int raw_mm = -1;
         const char* error = nullptr;
+        bool cached = false;
+
+        const char* State() const {
+            return error ? error : (mm < 0 ? "no_target" : "distance");
+        }
     };
+
+    // 启动前只接受新帧，避免把缓存的空旷结果用于下一次行驶。
+    Reading BeforeStart() {
+        for (int attempt = 0; ; ++attempt) {
+            auto sample = Read();
+            if (!sample.cached && !sample.error) return sample;
+            if (sample.error && !Retryable(sample)) return sample;
+            if (attempt == 3) return Fail("preflight_timeout", sample.raw_status, sample.raw_mm);
+            vTaskDelay(pdMS_TO_TICKS(40));
+        }
+    }
 
     Reading Read() {
         if (!ok_) return Fail("not_initialized");
@@ -51,7 +70,9 @@ public:
                 esp_timer_get_time() - last_sample_us_ > MAX_SAMPLE_AGE_US) {
                 return Fail("no_fresh_sample");
             }
-            return last_;
+            auto cached = last_;
+            cached.cached = true;
+            return cached;
         }
         uint8_t buf[12];
         if (!ReadReg(0x14, buf, 12) || !WriteReg(0x0B, 0x01)) return Fail("i2c_result");
@@ -59,6 +80,7 @@ public:
         // RESULT_RANGE_STATUS[6:3] 是设备原始状态，与 ST API 的 RangeStatus 编号不同。
         const int code = (buf[0] >> 3) & 0x0F;
         const int mm = (buf[10] << 8) | buf[11];
+        // 只有已识别的超量程组合可返回 no_target；错误帧中的距离不参与放行。
         const bool out_of_range = mm == 8190 || mm == 8191;
         if (code != RANGE_COMPLETE && !(code == NO_TARGET && out_of_range)) {
             return Fail("invalid_status", code, mm);
@@ -70,6 +92,13 @@ public:
     }
 
 private:
+    static bool Retryable(const Reading& sample) {
+        // 仅在静止时重读暂时无更新或信号质量异常；硬件、通信、近距限幅不重试。
+        if (sample.raw_status < 0) return sample.error && std::strcmp(sample.error, "no_fresh_sample") == 0;
+        return sample.raw_status == 5 || sample.raw_status == 6 ||
+               sample.raw_status == 7 || sample.raw_status == 9;
+    }
+
     static constexpr uint8_t SEQUENCE = 0xE8;
     static constexpr int BUDGET_US = 33000;
 
@@ -187,7 +216,7 @@ private:
 
     static constexpr int RANGE_COMPLETE = 11;
     static constexpr int NO_TARGET = 4;
-    static constexpr int64_t MAX_SAMPLE_AGE_US = 500000;
+    static constexpr int64_t MAX_SAMPLE_AGE_US = 120000;
     int64_t last_sample_us_ = -1;
     Reading last_;
     int64_t last_warning_us_ = -1000000;

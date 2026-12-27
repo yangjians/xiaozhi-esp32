@@ -1,9 +1,10 @@
 // car_controller.h —— 小车主控制器：组装各模块 + 注册 MCP 语音工具 + 协调逻辑
 // 模块文件：motor_driver.h（电机） tof_sensor.h（激光） servo.h（舵机）
 //           line_sensor.h（循迹） battery_monitor.h（电量） i2c_bus.h（共享I2C）
-// 语音工具：前进/后退/左转/右转/停、测距、摇头、扫描、循迹开关、电量查询
+// 语音工具：前进/后退/左转/右转/停、测距、摇头、扫描、可选循迹开关、电量查询
 #pragma once
 #include <cstdio>
+#include <expected>
 #include <mutex>
 #include <string>
 #include <esp_log.h>
@@ -22,9 +23,12 @@ public:
         motor_.Init();
         const bool tof_ready = tof_.Init();
         servo_.Init();
-        line_.Init();
         battery_.Init();
-        xTaskCreate(&CarController::LineTask, "line_follow", 3072, this, 5, nullptr);
+        if constexpr (ENABLE_LINE_FOLLOW) {
+            line_.Init();
+            ESP_ERROR_CHECK(xTaskCreate(&CarController::LineTask, "line_follow", 3072,
+                                        this, 5, nullptr) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+        }
         ESP_ERROR_CHECK(xTaskCreate(&CarController::ObstacleTask, "obstacle", 3072,
                                     this, 5, nullptr) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
         RegisterTools();
@@ -45,7 +49,7 @@ public:
     // BOOT 键在行驶时作为本地停车键；静止时保留原有功能。
     bool StopIfMoving() {
         std::lock_guard lock(control_mutex_);
-        if (!motor_.moving() && !line_following_) return false;
+        if (!motor_.moving() && !line_following_ && !checking_range_) return false;
         StopLocked();
         ESP_LOGI("Car", "Stopped by BOOT button");
         return true;
@@ -62,7 +66,12 @@ private:
     bool line_following_ = false;
     bool scan_in_progress_ = false;
     bool remote_control_available_ = false;
+    bool checking_range_ = false;
+    bool recovering_ = false;
+    uint32_t motion_epoch_ = 0;
 
+    // 当前底盘未安装 TCRT5000，不配置 GPIO8/9，也不向模型提供循迹工具。
+    static constexpr bool ENABLE_LINE_FOLLOW = false;
     static constexpr int DEFAULT_DRIVE_SPEED = 80;
     static constexpr int DEFAULT_DRIVE_DURATION_MS = 1000;
     static constexpr int DEFAULT_TURN_DURATION_MS = 500;
@@ -71,13 +80,43 @@ private:
     static constexpr int OBSTACLE_STOP_DISTANCE_MM = 150;
 
     void StopLocked() {
+        ++motion_epoch_;
+        checking_range_ = false;
         line_following_ = false;
         motor_.Stop();
     }
 
+    // 先停车，释放控制锁再等待激光新帧。BOOT、断网或其他指令可取消此次启动。
+    std::expected<void, std::string> CheckForward(std::unique_lock<std::mutex>& lock) {
+        StopLocked();
+        if (recovering_) return std::unexpected("Range sensor recovering; car stopped");
+        if (!servo_.AtTarget() || servo_.angle() != 90) {
+            servo_.MoveTo(90);
+            return std::unexpected("Head is returning to center; retry when it is stable");
+        }
+        const auto epoch = motion_epoch_;
+        checking_range_ = true;
+        lock.unlock();
+        TofSensor::Reading reading;
+        {
+            std::lock_guard sensor_lock(tof_mutex_);
+            reading = tof_.BeforeStart();
+        }
+        lock.lock();
+        if (epoch != motion_epoch_) return std::unexpected("Drive cancelled during range check");
+        checking_range_ = false;
+        if (StopForRangeLocked(reading)) {
+            if (reading.error) return std::unexpected(std::string("Range fault: ") + reading.error +
+                                                      "; car stopped, do not report a distance");
+            return std::unexpected("Obstacle detected at " + std::to_string(reading.mm) + " mm");
+        }
+        ESP_LOGI("Car", "Preflight %s mm=%d raw_status=%d", reading.State(), reading.mm, reading.raw_status);
+        return {};
+    }
+
     // 手动行驶（会退出循迹模式）
     ToolResult Drive(int left, int right, int duration_ms) {
-        std::lock_guard lock(control_mutex_);
+        std::unique_lock lock(control_mutex_);
         if (scan_in_progress_) return std::unexpected("Car is scanning; wait until the scan completes");
         if (!remote_control_available_) return std::unexpected("Remote control connection is unavailable");
         if (duration_ms != 0 &&
@@ -89,19 +128,11 @@ private:
         if (continuous && !forward) return std::unexpected("Only forward supports continuous driving");
         if (forward) {
             ESP_LOGI("Car", "Forward requested duration_ms=%d speed=%d", duration_ms, left);
-            // 激光装在头部。前进前检查朝向及测距，防止先启动再发现近障。
-            if (!servo_.AtTarget() || servo_.angle() != 90) {
-                StopLocked();
-                servo_.MoveTo(90);
-                return std::unexpected("Head is returning to center; retry when it is stable");
-            }
-            auto reading = ReadDistance();
-            if (StopForRangeLocked(reading)) {
-                if (reading.error) return std::unexpected("Range unavailable; do not report a distance");
-                return std::unexpected("Obstacle detected at " + std::to_string(reading.mm) + " mm");
-            }
+            auto check = CheckForward(lock);
+            if (!check) return std::unexpected(check.error());
+        } else {
+            StopLocked();
         }
-        StopLocked();
         if (!motor_.Move(left, right, duration_ms)) return std::unexpected("Unable to start motor timer");
         ESP_LOGI("Car", "Drive left=%d right=%d duration_ms=%d (%s)", left, right,
                  duration_ms, continuous ? "continuous" : "timed");
@@ -116,7 +147,8 @@ private:
     bool StopForRangeLocked(const TofSensor::Reading& reading) {
         if (reading.error) {
             StopLocked();
-            ESP_LOGW("Car", "Range fault: %s, stopped", reading.error);
+            ESP_LOGW("Car", "Range fault: %s raw_status=%d raw_mm=%d, stopped",
+                     reading.error, reading.raw_status, reading.raw_mm);
             return true;
         }
         if (reading.mm > 0 && reading.mm < OBSTACLE_STOP_DISTANCE_MM) {
@@ -132,6 +164,7 @@ private:
         {
             std::lock_guard lock(control_mutex_);
             if (scan_in_progress_) return std::unexpected("Car is already scanning");
+            if (recovering_) return std::unexpected("Range sensor recovering");
             scan_in_progress_ = true;
             StopLocked();
         }
@@ -182,26 +215,56 @@ private:
             }
         }
     }
-    // 避障任务：前进时 100ms 轮询激光距离，15cm 内自动停车
+    // 监测与启动共用同一传感器。故障恢复只修复测距，绝不重放行驶命令。
     static void ObstacleTask(void* arg) {
         auto* self = static_cast<CarController*>(arg);
         int64_t next_log_us = 0;
+        int64_t next_recovery_us = 0;
+        int faults = 0;
         while (true) {
-            vTaskDelay(pdMS_TO_TICKS(100));
+            vTaskDelay(pdMS_TO_TICKS(50));
+            uint32_t epoch;
             {
                 std::lock_guard lock(self->control_mutex_);
-                if (self->scan_in_progress_) continue;
+                if (self->scan_in_progress_ || self->checking_range_) continue;
+                epoch = self->motion_epoch_;
             }
             auto reading = self->ReadDistance();
+            const auto now = esp_timer_get_time();
+            bool recover = false;
             {
                 std::lock_guard lock(self->control_mutex_);
-                if (self->scan_in_progress_) continue;
-                if (self->motor_.moving_forward()) self->StopForRangeLocked(reading);
+                if (epoch != self->motion_epoch_ || self->scan_in_progress_ || self->checking_range_) continue;
+                if (self->motor_.moving_forward() || self->line_following_) {
+                    self->StopForRangeLocked(reading);
+                }
+                // 光学信号异常只重测；连续通信失败、未初始化或停更才重新初始化。
+                if (reading.error && reading.raw_status < 0) {
+                    if (faults < 5) ++faults;
+                } else {
+                    faults = 0;
+                }
+                if (faults >= 5 && now >= next_recovery_us && !self->motor_.moving() &&
+                    !self->line_following_) {
+                    self->recovering_ = true;
+                    recover = true;
+                    next_recovery_us = now + 5000000;
+                    faults = 0;
+                }
             }
-            const auto now = esp_timer_get_time();
-            if (!reading.error && now >= next_log_us) {
-                ESP_LOGI("ToF", "mm=%d raw_status=%d raw_mm=%d angle=%d",
-                         reading.mm, reading.raw_status, reading.raw_mm, self->servo_.angle());
+            if (recover) {
+                bool ok;
+                {
+                    std::lock_guard lock(self->tof_mutex_);
+                    ok = self->tof_.Init();
+                }
+                std::lock_guard lock(self->control_mutex_);
+                self->recovering_ = false;
+                ESP_LOGI("ToF", "Recovery %s; no automatic restart", ok ? "ready" : "failed");
+            } else if (!reading.error && now >= next_log_us) {
+                ESP_LOGI("ToF", "%s mm=%d raw_status=%d raw_mm=%d angle=%d cached=%d",
+                         reading.State(), reading.mm, reading.raw_status, reading.raw_mm,
+                         self->servo_.angle(), static_cast<int>(reading.cached));
                 next_log_us = now + 1000000;
             }
         }
@@ -248,15 +311,16 @@ private:
                 return Drive(s, -s, p["duration_ms"].value<int>());
             });
         mcp.AddTool("self.car.get_distance",
-            "Measure along the head direction in mm. -1 means no target in range. Never invent a distance on error.",
+            "沿头部方向测距，单位毫米。-1 表示量程内未发现目标，不能读作负一毫米。"
+            "工具报错表示测距不可用，不要猜测距离或声称前方有障碍。",
             PropertyList(),
             [this](const PropertyList&) -> ToolResult {
                 std::lock_guard lock(control_mutex_);
-                if (scan_in_progress_ || !servo_.AtTarget()) {
+                if (scan_in_progress_ || recovering_ || checking_range_ || !servo_.AtTarget()) {
                     return std::unexpected("Laser is scanning or turning; wait until it is stable");
                 }
                 auto reading = ReadDistance();
-                if (motor_.moving_forward()) StopForRangeLocked(reading);
+                if (motor_.moving_forward() || line_following_) StopForRangeLocked(reading);
                 if (reading.error) return std::unexpected("Range unavailable; do not report a distance");
                 ESP_LOGI("Car", "Distance mm=%d raw_status=%d", reading.mm, reading.raw_status);
                 return ReturnValue(reading.mm);
@@ -272,7 +336,7 @@ private:
             [this](const PropertyList& p) -> ToolResult {
                 std::lock_guard lock(control_mutex_);
                 if (scan_in_progress_) return std::unexpected("Car is scanning; wait until the scan completes");
-                if ((motor_.moving_forward() || line_following_) && p["angle"].value<int>() != 90) {
+                if ((checking_range_ || motor_.moving_forward() || line_following_) && p["angle"].value<int>() != 90) {
                     StopLocked();  // 头部转向前停车，避免失去正前方避障。
                 }
                 servo_.MoveTo(p["angle"].value<int>(), p["speed_dps"].value<int>());
@@ -288,18 +352,25 @@ private:
             });
         scan_tool->set_run_in_background(true);
         mcp.AddTool(std::move(scan_tool));
-        mcp.AddTool("self.car.line_follow",
-            "Start or stop IR line following mode. The car follows a black line on the floor by itself.",
-            PropertyList({Property("enable", kPropertyTypeBoolean)}),
-            [this](const PropertyList& p) -> ToolResult {
-                std::lock_guard lock(control_mutex_);
-                bool enable = p["enable"].value<bool>();
-                if (enable && scan_in_progress_) return std::unexpected("Car is scanning; wait until the scan completes");
-                if (enable && !remote_control_available_) return std::unexpected("Remote control connection is unavailable");
-                StopLocked();
-                line_following_ = enable;
-                return ReturnValue(true);
-            });
+        if constexpr (ENABLE_LINE_FOLLOW) {
+            mcp.AddTool("self.car.line_follow",
+                "Start or stop IR line following mode. The car follows a black line on the floor by itself.",
+                PropertyList({Property("enable", kPropertyTypeBoolean)}),
+                [this](const PropertyList& p) -> ToolResult {
+                    std::unique_lock lock(control_mutex_);
+                    bool enable = p["enable"].value<bool>();
+                    if (enable && scan_in_progress_) return std::unexpected("Car is scanning; wait until the scan completes");
+                    if (enable && !remote_control_available_) return std::unexpected("Remote control connection is unavailable");
+                    if (enable) {
+                        auto check = CheckForward(lock);
+                        if (!check) return std::unexpected(check.error());
+                        line_following_ = true;
+                    } else {
+                        StopLocked();
+                    }
+                    return ReturnValue(true);
+                });
+        }
         mcp.AddTool("self.car.battery",
             "Get battery remaining percentage estimate and current draw in mA (INA219 coulomb counting). Call with reset=true after a full charge to recalibrate.",
             PropertyList({Property("reset", kPropertyTypeBoolean)}),
@@ -311,7 +382,7 @@ private:
                 return std::string(buf);
             });
         mcp.AddTool("self.car.stop",
-            "Stop the car immediately, including continuous driving and line following. "
+            "Stop the car immediately, including continuous driving. "
             "Use for 停下, 停车, 停止, 不要走了, or stop.",
             PropertyList(),
             [this](const PropertyList&) -> ReturnValue {
