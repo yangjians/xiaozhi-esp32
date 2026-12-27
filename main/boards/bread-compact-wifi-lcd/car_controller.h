@@ -103,7 +103,7 @@ private:
         TofSensor::Reading reading;
         {
             std::lock_guard sensor_lock(tof_mutex_);
-            reading = tof_.BeforeStart();
+            reading = tof_.ReadStationary();
         }
         lock.lock();
         if (epoch != motion_epoch_) return std::unexpected("Drive cancelled during range check");
@@ -137,6 +137,10 @@ private:
         if (!motor_.Move(left, right, duration_ms)) return std::unexpected("Unable to start motor timer");
         ESP_LOGI("Car", "Drive left=%d right=%d duration_ms=%d (%s)", left, right,
                  duration_ms, duration_ms == CONTINUOUS_FORWARD_MS ? "continuous" : "timed");
+        if ((left < 0) != (right < 0)) {
+            return ReturnValue(std::string("已开始原地转向，计划时长") + std::to_string(duration_ms) +
+                "毫秒。原方向测距已失效。转完后请重新调用测距工具，不能沿用上次障碍信息。");
+        }
         if (forward && range_fault_) {
             return ReturnValue(std::string("已启动。") + range_warning_ + "当前无法确认障碍距离，请随时准备停车。");
         }
@@ -203,9 +207,8 @@ private:
             }
             // 指令角度到达后等待机构稳定，再刷新并读取测距结果。
             vTaskDelay(pdMS_TO_TICKS(450));
-            ReadDistance();
-            vTaskDelay(pdMS_TO_TICKS(120));
-            d[i] = ReadDistance();
+            std::lock_guard sensor_lock(tof_mutex_);
+            d[i] = tof_.ReadStationary();
         }
         servo_.MoveTo(90, speed_dps);
         if (!servo_.WaitForTarget()) completed = false;
@@ -311,7 +314,7 @@ private:
             });
         };
         mcp.AddTool("self.car.forward",
-            "前进。明确时长优先，即使有“一直/持续”也按秒数乘1000传 duration_ms。"
+            "用户要求前进时调用本工具，设备会重新测距，不根据历史障碍信息拒绝前进。明确时长优先，即使有“一直/持续”也按秒数乘1000传 duration_ms。"
             "持续前进10秒、一直往前走十秒均传 duration_ms=10000，5秒传5000。"
             "定时范围100-60000毫秒。持续前进、一直往前走、一直走，未指定时间时传60000，单次最多60秒，禁止自动续发。"
             "普通往前走省略时长，默认1000毫秒。speed 为百分比，默认80。"
@@ -344,15 +347,34 @@ private:
             });
         mcp.AddTool("self.car.get_distance",
             "沿头部方向测距。正数为毫米，文字按原意回答。超量程或弱回波不代表功能不可用。"
-            "不要猜测距离或保证前方安全。",
+            "每次询问都调用本工具，尤其在车身移动、转向或转头之后。不要引用上次测距，不要保证前方安全。",
             PropertyList(),
             [this](const PropertyList&) -> ToolResult {
-                std::lock_guard lock(control_mutex_);
+                std::unique_lock lock(control_mutex_);
                 if (scan_in_progress_ || recovering_ || checking_range_ || !servo_.AtTarget()) {
-                    return std::unexpected("Laser is scanning or turning; wait until it is stable");
+                    return std::unexpected("测距尚未就绪，请稍后重新测量，不要沿用旧距离。");
                 }
-                auto reading = ReadDistance();
-                if (motor_.moving_forward() || line_following_) StopForRangeLocked(reading);
+                TofSensor::Reading reading;
+                if (motor_.moving_forward() || line_following_) {
+                    // 行驶中不清中断、不延时，近障仍立即停车。
+                    reading = ReadDistance();
+                    StopForRangeLocked(reading);
+                } else {
+                    if (motor_.moving()) {
+                        return std::unexpected("车身仍在转向或后退，请停稳后重新测量，不要沿用旧距离。");
+                    }
+                    const auto epoch = motion_epoch_;
+                    const int angle = servo_.angle();
+                    lock.unlock();
+                    {
+                        std::lock_guard sensor_lock(tof_mutex_);
+                        reading = tof_.ReadStationary();
+                    }
+                    lock.lock();
+                    if (epoch != motion_epoch_ || !servo_.AtTarget() || angle != servo_.angle()) {
+                        return std::unexpected("测量期间方向或状态改变，请重新测量。");
+                    }
+                }
                 if (reading.error || reading.mm < 0) {
                     return ReturnValue(std::string(RangeMessage(reading)));
                 }
@@ -373,6 +395,7 @@ private:
                 if ((checking_range_ || motor_.moving_forward() || line_following_) && p["angle"].value<int>() != 90) {
                     StopLocked();  // 头部转向前停车，避免失去正前方避障。
                 }
+                if (p["angle"].value<int>() != servo_.angle() && !checking_range_) ++motion_epoch_;
                 servo_.MoveTo(p["angle"].value<int>(), p["speed_dps"].value<int>());
                 return ReturnValue(true);
             });

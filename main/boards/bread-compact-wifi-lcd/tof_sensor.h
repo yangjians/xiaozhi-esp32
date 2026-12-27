@@ -50,8 +50,27 @@ public:
         }
     };
 
-    // 启动前只接受新帧，避免把缓存的空旷结果用于下一次行驶。
-    Reading BeforeStart() {
+    // 仅静止时调用。丢弃旧方向锁存的结果和正在曝光的第一帧。
+    // 清中断后再等一轮完整测量，不能用取出寄存器的时间代替采样时间。
+    Reading ReadStationary() {
+        if (!ok_) return Fail("not_initialized");
+        last_sample_us_ = -1;
+        last_ = {};
+        vTaskDelay(pdMS_TO_TICKS(60));
+        if (!WriteReg(0x0B, 1)) return Fail("i2c_clear");
+        // 等到下一帧就绪后清掉它，确保最终接受的帧从头到尾都在新朝向。
+        bool drained = false;
+        for (int poll = 0; poll < 8; ++poll) {
+            vTaskDelay(pdMS_TO_TICKS(10) + 1);
+            uint8_t status = 0;
+            if (!ReadReg(0x13, &status, 1)) return Fail("i2c_status");
+            if ((status & 7) == 0) continue;
+            if (!WriteReg(0x0B, 1)) return Fail("i2c_clear");
+            drained = true;
+            break;
+        }
+        if (!drained) return Fail("no_fresh_sample");
+        vTaskDelay(pdMS_TO_TICKS(40));
         for (int attempt = 0; ; ++attempt) {
             auto sample = Read();
             if (!sample.cached && !sample.error) return sample;
