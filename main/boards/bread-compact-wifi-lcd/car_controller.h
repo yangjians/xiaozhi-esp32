@@ -87,7 +87,9 @@ private:
     enum class Cruise { Off, Front, Driving, Left, Right, Center, Turning, Recheck };
     Cruise cruise_ = Cruise::Off;
     static constexpr int CRUISE_SERVO_DPS = 120;
-    static constexpr int SIDE_CLEARANCE_MM = 300;
+    // 两侧净空阈值 180mm：实车验证左右 175/217mm 被原 300mm 阈值误拦停车，
+    // 肉眼有空间却不肯转；180mm 对本车车宽够用，再低容易蹭障碍。
+    static constexpr int SIDE_CLEARANCE_MM = 180;
     static constexpr int AUTO_TURN_MS = 400;
     static constexpr int AUTO_TURN_SPEED = 65;
     int cruise_speed_ = 0;
@@ -138,7 +140,9 @@ private:
         if (!driving) {
             if (now >= head_timeout_us_) return EndCruiseLocked("转头超时，已停车");
             if (!servo_.AtTarget()) return;
-            if (!settled_us_) settled_us_ = now + 250000;
+            // 舵机带屏幕+激光负载，实际转动慢于指令推算角度，
+            // 到位后等 400ms 机构稳定再测距，避免还没转到位就读数。
+            if (!settled_us_) settled_us_ = now + 400000;
             if (now < settled_us_) return;
         }
         if (cruise_ == Cruise::Center) {
@@ -166,13 +170,13 @@ private:
         if (r.error) return EndCruiseLocked("巡航测距异常，已停车");
         if (cruise_ == Cruise::Left) {
             left_mm_ = r.mm;
-            AimLocked(Cruise::Right, 150);
+            AimLocked(Cruise::Right, 180);  // 正右
             return;
         }
         if (cruise_ == Cruise::Right) {
             ESP_LOGI("Car", "Cruise left_mm=%d right_mm=%d", left_mm_, r.mm);
             // 无回波（mm<0）是超量程，按通畅处理，等效大距离参与比较和选向，
-            // 与前方障碍判断（mm>0 才算障碍）保持一致；只有真实读数 <300mm
+            // 与前方障碍判断（mm>0 才算障碍）保持一致；只有真实读数 <180mm
             // 才算空间不足。已知取舍：黑色吸光面、玻璃也可能无回波被误判通畅，
             // 转向后回正复检前方仍有障碍会停车兜底。
             constexpr int NO_ECHO_CLEAR_MM = 2000;
@@ -190,7 +194,7 @@ private:
             motor_.Stop();
             if (cruise_ == Cruise::Recheck) return EndCruiseLocked("转向后仍有障碍，已停车");
             ESP_LOGI("Car", "Cruise obstacle=%d mm, scanning", r.mm);
-            AimLocked(Cruise::Left, 30);
+            AimLocked(Cruise::Left, 0);  // 正左
             return;
         }
         if (!driving) {
@@ -319,7 +323,7 @@ private:
             StopLocked();
         }
         TofSensor::Reading d[3] = {};
-        const int angles[3] = {30, 90, 150};
+        const int angles[3] = {0, 90, 180};  // 手动扫描同样看正左/正前/正右，与巡航一致
         bool completed = true;
         for (int i = 0; i < 3; i++) {
             servo_.MoveTo(angles[i], speed_dps);
@@ -522,7 +526,7 @@ private:
                             Servo::MIN_SPEED_DPS, Servo::MAX_SPEED_DPS);
         };
         mcp.AddTool("self.car.look",
-            "Turn the head smoothly. angle: 20=left, 90=forward, 160=right. "
+            "Turn the head smoothly. angle: 0=left, 90=forward, 180=right. "
             "speed_dps: degrees per second, default 60; slow 30, fast 120. Returns when movement starts.",
             PropertyList({Property("angle", kPropertyTypeInteger, 0, 180), servo_speed()}),
             [this](const PropertyList& p) -> ToolResult {

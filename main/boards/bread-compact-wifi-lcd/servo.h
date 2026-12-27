@@ -77,9 +77,10 @@ public:
 private:
     // CH0 留给屏幕背光，CH4~7 用于左右电机。
     static constexpr ledc_channel_t SERVO_CHANNEL = LEDC_CHANNEL_1;
-    // 屏幕和激光线缆保护：保持原来的 20~160 度限位。
-    static constexpr int MIN_ANGLE = 20;
-    static constexpr int MAX_ANGLE = 160;
+    // 放宽到 0~180 度全行程，巡航/手动扫描可看正左、正右。
+    // 注意：极端角度下屏幕和激光线缆余量需实车确认，避免拉紧或蹭底盘。
+    static constexpr int MIN_ANGLE = 0;
+    static constexpr int MAX_ANGLE = 180;
     static constexpr int MDEG_PER_DEG = 1000;
     static constexpr int UPDATE_INTERVAL_MS = 20;
 
